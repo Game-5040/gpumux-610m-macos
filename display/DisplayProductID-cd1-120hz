@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>DisplayProductID</key>
+	<integer>3281</integer>
+	<key>DisplayProductName</key>
+	<string>HP OMEN 16 Built-in Retina Display (60/120Hz)</string>
+	<key>DisplayVendorID</key>
+	<integer>2533</integer>
+	<key>IODisplayEDID</key>
+	<data>
+	AP///////wAJ5dEMof8AAA4iAQSlIhZ4B4oFplRMmCUOUFQAAAABAQEBAQEBAQEBAQEB
+	AQEBQL8AoKBAeGUwIDYAWdcQAAAaAAAA/Qw88LGxdgEKICAgICAggOUAoKBAyGAwIDYA
+	WdcQAAAaAAAA/ABPTUVOMTYtMTIwSHoKAJc=
+	</data>
+	<key>scale-resolutions</key>
+	<array>
+		<data>
+		AAAKAAAABkAAAAAB
+		</data>
+		<data>
+		AAALQAAABwgAAAAB
+		</data>
+		<data>
+		AAAMgAAAB9AAAAAB
+		</data>
+		<data>
+		AAANIAAACDQAAAAB
+		</data>
+		<data>
+		AAANgAAACHAAAAAB
+		</data>
+		<data>
+		AAAPAAAACWAAAAAB
+		</data>
+		<data>
+		AAAQAAAACgAAAAAB
+		</data>
+	</array>
+	<key>target-default-ppmm</key>
+	<real>8.4</real>
+</dict>
+</plist>

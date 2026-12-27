@@ -1,0 +1,6 @@
+.DS_Store
+*.o
+*.hex
+*.log
+*.bak-*
+build/

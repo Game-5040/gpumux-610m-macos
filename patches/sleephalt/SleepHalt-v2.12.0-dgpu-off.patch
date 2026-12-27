@@ -1,0 +1,339 @@
+--- s0ix-sleep-macos/kext/SleepHalt.cpp	2026-12-25 16:54:04
++++ sleep-research/phase1/SleepHalt.cpp	2026-12-27 09:32:52
+@@ -114,6 +114,18 @@
+ #define AMD_PMC_RESULT_OK          0x01u
+ #define SOC_SUBSYSTEM_IP_MAX       12
+ 
++/* AMD APU 610M SMU 13.0.5 (Linux smu_v13_0_5_ppsmc.h) 邮箱：与 amd_pmc 同属 MP1 0x03B10xxx */
++#define GFX_SMU_SMN_MSG            0x03B10508u   /* C2PMSG_2  (gPmcBase + 0x508) */
++#define GFX_SMU_SMN_RSP            0x03B10984u   /* C2PMSG_33 (gPmcBase + 0x984) */
++#define GFX_SMU_SMN_ARG            0x03B10988u   /* C2PMSG_34 (gPmcBase + 0x988) */
++#define GFX_SMU_OFF_MSG            0x508u
++#define GFX_SMU_OFF_RSP            0x984u
++#define GFX_SMU_OFF_ARG            0x988u
++#define GFX_SMU_MSG_POWER_DOWN_VCN   0x05u       /* PPSMC_MSG_PowerDownVcn */
++#define GFX_SMU_MSG_POWER_DOWN_JPEG  0x12u       /* PPSMC_MSG_PowerDownJpeg */
++#define GFX_SMU_MSG_ALLOW_GFXOFF     0x16u       /* PPSMC_MSG_AllowGfxOff */
++#define GFX_SMU_MSG_DISALLOW_GFXOFF  0x17u       /* PPSMC_MSG_DisallowGfxOff */
++
+ struct SmuMetrics {
+     uint32_t table_version;
+     uint32_t hint_count;
+@@ -226,7 +238,23 @@
+ static volatile uint32_t gEnableLidWake    = 1;     /* Phase 3H: 合盖入睡时临时放开 GPE0 bit7 (EC0._GPE=7) 实现开盖自动唤醒 */
+ static volatile uint32_t gEnableLowP       = 0;     /* Phase 4 (v2.8.0): 睡前全核压 CPPC=Lowest/EPP=255 + 关 CPB，醒后还原 */
+ static volatile uint32_t gEnableFixCbase   = 0;     /* Phase 4B (v2.9.0): 1=进C2/C3前将非0x413的MSR 0xC0010073修正为0x413并醒后还原, 2=+睡前全核修正 */
++static volatile uint32_t gEnableGfxOff     = 0;     /* Phase 5 (v2.11.0): 核显 SMU 13.0.5 门控 (0=关, bit0=Allow/DisallowGfxOff, bit1=+PowerDownVcn/Jpeg) */
++static IOACPIPlatformDevice *gPepDevPtr    = nullptr;
++static volatile uint32_t gNvOffBootArg     = 0;     /* v2.12.0: 仅 boot-args 含 -nvoff 时置 1 */
++static volatile uint32_t gDgpuOffState     = 0;     /* v2.12.0: 0=通电, 1=已通过 kern.s0halt_dgpu_off 物理断电 */
+ 
++/* Phase 5 (v2.11.0): 核显 SMU 13.0.5 GFXOFF/VCN 探针与遥测 */
++static volatile uint32_t gGfxOffActive     = 0;
++static volatile uint32_t gGfxSmuPmcProbe   = 0;
++static volatile uint32_t gGfxSmuSmnProbe   = 0;
++static volatile uint32_t gGfxSmuVia        = 0;     /* 0=none, 1=pmc MMIO, 2=root SMN */
++static volatile uint32_t gGfxOffEnOk       = 0;
++static volatile uint32_t gGfxOffExOk       = 0;
++static volatile uint32_t gGfxRspAllow      = 0;
++static volatile uint32_t gGfxRspDis        = 0;
++static volatile uint32_t gGfxRspVcn        = 0;
++static volatile uint32_t gGfxRspJpeg       = 0;
++
+ /* Phase 4: CPPC/CPB 全核保存/恢复与 C-state MSR / FCH PMx60..6F 采样 */
+ static uint64_t          gSavedCppcReq[MAX_CPUS];
+ static uint64_t          gSavedHwcr[MAX_CPUS];
+@@ -613,6 +641,16 @@
+     uint32_t v = io_inl(PORT_PCI_DATA);
+     ml_set_interrupts_enabled(ie);
+     return v;
++}
++
++static void smn_write32(uint32_t smnAddr, uint32_t val)
++{
++    boolean_t ie = ml_set_interrupts_enabled(FALSE);
++    io_outl(PORT_PCI_ADDR, 0x80000060u); /* 00:00.0 + 0x60 NB_SMN_INDEX */
++    io_outl(PORT_PCI_DATA, smnAddr);
++    io_outl(PORT_PCI_ADDR, 0x80000064u); /* 00:00.0 + 0x64 NB_SMN_DATA */
++    io_outl(PORT_PCI_DATA, val);
++    ml_set_interrupts_enabled(ie);
+ }
+ 
+ static inline uint32_t pmc_read32(uint32_t off)
+@@ -660,6 +698,58 @@
+         return true;
+     }
+     return false;
++}
++
++/* 核显 SMU 13.0.5 (C2PMSG_2/33/34) 消息发送：优先用已映射的 MP1 MMIO (gPmcBase)，不可用时回退 00:00.0 SMN */
++static uint32_t gfx_smu_send_cmd(uint32_t msg, uint32_t arg, uint32_t *outArg)
++{
++    bool usePmc = false;
++    if (gPmcBase != nullptr) {
++        uint32_t probe = pmc_read32(GFX_SMU_OFF_RSP);
++        if (probe != 0xFFFFFFFFu && probe != 0u) {
++            usePmc = true;
++        }
++    }
++    if (!usePmc && gRootId != 0x14D81022u) {
++        return 0xEE00u;
++    }
++    gGfxSmuVia = usePmc ? 1u : 2u;
++
++    auto readReg = [&](uint32_t pmcOff, uint32_t smnAddr) -> uint32_t {
++        return usePmc ? pmc_read32(pmcOff) : smn_read32(smnAddr);
++    };
++    auto writeReg = [&](uint32_t pmcOff, uint32_t smnAddr, uint32_t val) {
++        if (usePmc) pmc_write32(pmcOff, val);
++        else        smn_write32(smnAddr, val);
++    };
++
++    uint32_t rsp = 0;
++    for (int i = 0; i < 1000; i++) {
++        rsp = readReg(GFX_SMU_OFF_RSP, GFX_SMU_SMN_RSP);
++        if (rsp != 0u && rsp != 0xFFFFFFFFu) break;
++        IODelay(50);
++    }
++    if (rsp == 0u || rsp == 0xFFFFFFFFu) {
++        return 0xEE01u;
++    }
++
++    writeReg(GFX_SMU_OFF_RSP, GFX_SMU_SMN_RSP, 0u);
++    writeReg(GFX_SMU_OFF_ARG, GFX_SMU_SMN_ARG, arg);
++    writeReg(GFX_SMU_OFF_MSG, GFX_SMU_SMN_MSG, msg);
++
++    rsp = 0;
++    for (int i = 0; i < 4000; i++) {
++        rsp = readReg(GFX_SMU_OFF_RSP, GFX_SMU_SMN_RSP);
++        if (rsp != 0u) break;
++        IODelay(50);
++    }
++    if (rsp == 0u) {
++        return 0xEE02u;
++    }
++    if (rsp == AMD_PMC_RESULT_OK && outArg) {
++        *outArg = readReg(GFX_SMU_OFF_ARG, GFX_SMU_SMN_ARG);
++    }
++    return rsp;
+ }
+ 
+ static void probe_amd_pci_targets(void)
+@@ -1230,7 +1320,7 @@
+ 
+ /* ---------- sysctl 实时观测与切换 ---------- */
+ 
+-static char gStatusBuf[1536];
++static char gStatusBuf[2048];
+ 
+ static int sysctl_s0halt_status SYSCTL_HANDLER_ARGS
+ {
+@@ -1240,12 +1330,12 @@
+     uint32_t liveBlnk  = fch_read_blnk();
+ 
+     snprintf(gStatusBuf, sizeof(gStatusBuf),
+-             "ver=2.10.0 reg=%u pmInit=%u mode=%u max_ms=%u slc3=%u fixcb=%u(m=%u:%llx->%llx s=%u) lowp=%u(en=%u ex=%u min=%u req=%08llx->%08llx hwcr=%08llx->%08llx) "
++             "ver=2.11.0 reg=%u pmInit=%u mode=%u max_ms=%u slc3=%u fixcb=%u(m=%u:%llx->%llx s=%u) lowp=%u(en=%u ex=%u min=%u req=%08llx->%08llx hwcr=%08llx->%08llx) "
+              "socd3=%u hdef=%u wlan=%u psp=%u nobm=%u mtmr=%u "
+              "led=%u(blnk=%02x->%02x live=%02x) fanoff=%u(off=%u on=%u cpu=%u->%u) lidwake=%u(armed=%u lid=%u->%u) "
+              "pep=%u(dev=%u en=%u ex=%u) irq7=%u(armed=%u) "
+              "gpupwr=%u(off=%u on=%u nvhda=%u vid=%04x->%04x live=%04x pwen=%08x->%08x/%08x rest=%08x->%08x/%08x) "
+-             "igpu=%u(f=%u d3=%u d0=%u) acp=%u(f=%u d3=%u d0=%u) soc(d3=%u d0=%u) "
++             "igpu=%u(f=%u d3=%u d0=%u) gfxoff=%u(p=%x/%x via=%u en=%u ex=%u rsp=%x/%x/%x/%x) acp=%u(f=%u d3=%u d0=%u) soc(d3=%u d0=%u) "
+              "smu=%u(root=%08x base=%llx ok=%u ver=%08x dram=%llx mok=%u en=%u ex=%u rsp=%x) "
+              "plat=S:%llu/Q:%llu/A:%llu/W:%llu slave=H:%llu/W:%llu exit=hit:%llu/miss:%llu ipi=%llu "
+              "master=cnt:%llu/used:%u/ms:%llu/loops:%llu/wsrc:%u pend=%u->%u "
+@@ -1272,6 +1362,9 @@
+              (unsigned)gPwenBefore, (unsigned)gPwenAfter, (unsigned)livePwen,
+              (unsigned)gRestBefore, (unsigned)gRestAfter, (unsigned)liveRest,
+              (unsigned)gEnableIgpuD3, (unsigned)gIgpuFound, (unsigned)gIgpuD3Ok, (unsigned)gIgpuD0Ok,
++             (unsigned)gEnableGfxOff, (unsigned)gGfxSmuPmcProbe, (unsigned)gGfxSmuSmnProbe,
++             (unsigned)gGfxSmuVia, (unsigned)gGfxOffEnOk, (unsigned)gGfxOffExOk,
++             (unsigned)gGfxRspAllow, (unsigned)gGfxRspDis, (unsigned)gGfxRspVcn, (unsigned)gGfxRspJpeg,
+              (unsigned)gEnableAcpD3, (unsigned)gAcpFound, (unsigned)gAcpD3Ok, (unsigned)gAcpD0Ok,
+              (unsigned)gSocD3Ok, (unsigned)gSocD0Ok,
+              (unsigned)gEnableSmu, (unsigned)gRootId, (unsigned long long)gPmcPhys,
+@@ -1487,6 +1580,61 @@
+ 
+ static int sysctl_s0halt_lowp SYSCTL_HANDLER_ARGS     { return sysctl_u32_range(oidp, &gEnableLowP, 0u, 1u, req); }
+ static int sysctl_s0halt_fixcbase SYSCTL_HANDLER_ARGS { return sysctl_u32_range(oidp, &gEnableFixCbase, 0u, 2u, req); }
++static void pci_fn_enter_d3hot(uint8_t bus, uint8_t dev, uint8_t fn)
++{
++    uint32_t id = pci_cfg_read32(bus, dev, fn, 0);
++    if ((id & 0xFFFFu) != 0x10DEu) return;
++    uint32_t cmd = pci_cfg_read32(bus, dev, fn, 0x04);
++    if ((cmd & 0x0007u) != 0u) {
++        pci_cfg_write32(bus, dev, fn, 0x04, cmd & ~0x0007u);
++    }
++    uint8_t cap = (uint8_t)(pci_cfg_read32(bus, dev, fn, 0x34) & 0xFCu);
++    for (int hop = 0; hop < 32 && cap >= 0x40; hop++) {
++        uint32_t cval = pci_cfg_read32(bus, dev, fn, cap);
++        if ((cval & 0xFFu) == 0x01u) { /* PCI_CAP_ID_PM */
++            uint32_t pmcsr = pci_cfg_read32(bus, dev, fn, (uint8_t)(cap + 4));
++            pci_cfg_write32(bus, dev, fn, (uint8_t)(cap + 4), (pmcsr & ~3u) | 3u);
++            break;
++        }
++        cap = (uint8_t)((cval >> 8) & 0xFCu);
++    }
++}
++
++static int sysctl_s0halt_dgpu_off SYSCTL_HANDLER_ARGS
++{
++    uint32_t val = gDgpuOffState;
++    int err = sysctl_handle_int(oidp, &val, 0, req);
++    if (err || req->newptr == 0) return err;
++    if (val != 1u) return EINVAL;
++    if (gNvOffBootArg == 0u) return EPERM; /* 硬安全门：仅 -nvoff 仅核显模式下允许运行期断电 */
++    if (gPepDevPtr == nullptr) return ENODEV;
++
++    uint32_t vidPre = pci_cfg_read32(1, 0, 0, 0) & 0xFFFFu;
++    if (vidPre == 0xFFFFu) {
++        gDgpuOffState = 1u;
++        return 0;
++    }
++    if (vidPre != 0x10DEu) return ENODEV;
++
++    /* 按 PCIe 规范先清 BME/MSE 并切 01:00.1/01:00.0 进 D3hot，避免 D0 断电触发 Sync Flood */
++    pci_fn_enter_d3hot(1, 0, 1);
++    pci_fn_enter_d3hot(1, 0, 0);
++    IOSleep(20);
++
++    UInt32 res = 0;
++    IOReturn kr = gPepDevPtr->evaluateInteger("GPOF", &res);
++    IOSleep(10);
++    uint32_t vidPost = pci_cfg_read32(1, 0, 0, 0) & 0xFFFFu;
++    IOLog("SleepHalt v2.12.0: dgpu_off kr=0x%x res=%u vid=%04x->%04x\n",
++          (unsigned)kr, (unsigned)res, (unsigned)vidPre, (unsigned)vidPost);
++    if (vidPost == 0xFFFFu) {
++        gDgpuOffState = 1u;
++        return 0;
++    }
++    return EIO;
++}
++
++static int sysctl_s0halt_gfxoff SYSCTL_HANDLER_ARGS   { return sysctl_u32_range(oidp, &gEnableGfxOff, 0u, 3u, req); }
+ static int sysctl_s0halt_led SYSCTL_HANDLER_ARGS
+ {
+     uint32_t val = gEnableLed;
+@@ -1556,6 +1704,10 @@
+             nullptr, 0, sysctl_s0halt_lowp, "IU", "Phase 4: Pre-sleep CPPC LowestPerf/EPP=255 + CPB off, restore on wake");
+ SYSCTL_PROC(_kern, OID_AUTO, s0halt_fixcbase, CTLTYPE_INT | CTLFLAG_RW,
+             nullptr, 0, sysctl_s0halt_fixcbase, "IU", "Phase 4B: Fix MSR 0xC0010073 to 0x413 during C2/C3 sleep (0=off,1=halt,2=+plat)");
++SYSCTL_PROC(_kern, OID_AUTO, s0halt_gfxoff, CTLTYPE_INT | CTLFLAG_RW,
++            nullptr, 0, sysctl_s0halt_gfxoff, "IU", "Phase 5: AMD 610M SMU 13.0.5 AllowGfxOff/VCN (0=off,1=gfxoff,3=+vcn/jpeg)");
++SYSCTL_PROC(_kern, OID_AUTO, s0halt_dgpu_off, CTLTYPE_INT | CTLFLAG_RW,
++            nullptr, 0, sysctl_s0halt_dgpu_off, "IU", "iGPU-only: D3hot + PG00._OFF RTX 5070 power cut (requires -nvoff)");
+ SYSCTL_PROC(_kern, OID_AUTO, s0halt_cstates, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY,
+             nullptr, 0, sysctl_s0halt_cstates, "A", "Phase 4B: Live per-CPU AMD C-state MSR snapshot");
+ 
+@@ -1619,6 +1771,23 @@
+                         gPepEnOk++;
+                     }
+                 }
++                /* 1b. Phase 5 (v2.11.0): 核显 SMU 13.0.5 AllowGfxOff (+可选 PowerDownVcn/Jpeg)，在驱动已挂起后、igpud3/OS_HINT 之前发送 */
++                if (gEnableGfxOff != 0u) {
++                    gGfxRspAllow = 0u;
++                    gGfxRspVcn   = 0u;
++                    gGfxRspJpeg  = 0u;
++                    if ((gEnableGfxOff & 2u) != 0u) {
++                        gGfxRspVcn  = gfx_smu_send_cmd(GFX_SMU_MSG_POWER_DOWN_VCN, 0u, nullptr);
++                        gGfxRspJpeg = gfx_smu_send_cmd(GFX_SMU_MSG_POWER_DOWN_JPEG, 0u, nullptr);
++                    }
++                    if ((gEnableGfxOff & 1u) != 0u) {
++                        gGfxRspAllow = gfx_smu_send_cmd(GFX_SMU_MSG_ALLOW_GFXOFF, 0u, nullptr);
++                        if (gGfxRspAllow == AMD_PMC_RESULT_OK) {
++                            gGfxOffEnOk++;
++                            gGfxOffActive = 1u;
++                        }
++                    }
++                }
+                 /* 2. 睡眠前采样全部 12 个 PCI 节点 D-state/BME，按开关切 D3hot（全保存 BAR0..5 + CMD + 清 BME） */
+                 snapshot_pci_watch(false);
+                 if (gPciWatch[5].found) {
+@@ -1821,7 +1990,15 @@
+                         if (w == 0)      gIgpuD0Ok++;
+                         else if (w == 5) gAcpD0Ok++;
+                         else             gSocD0Ok++;
++                    }
++                }
++                /* 3b. Phase 5 (v2.11.0): 唤醒前恢复核显 DisallowGfxOff（在 OS_HINT 退出及 D3->D0 后、核显驱动恢复前） */
++                if (gGfxOffActive != 0u) {
++                    gGfxRspDis = gfx_smu_send_cmd(GFX_SMU_MSG_DISALLOW_GFXOFF, 0u, nullptr);
++                    if (gGfxRspDis == AMD_PMC_RESULT_OK) {
++                        gGfxOffExOk++;
+                     }
++                    gGfxOffActive = 0u;
+                 }
+                 /* 4. EC Modern Standby Exit */
+                 if (fPepDev && gEnablePep != 0u) {
+@@ -1852,8 +2029,12 @@
+ {
+     if (!IOService::start(provider)) return false;
+ 
+-    setProperty("SHVersion", "2.10.0");
++    setProperty("SHVersion", "2.12.0");
+ 
++    UInt32 nvoffFlag = 0;
++    if (PE_parse_boot_argn("-nvoff", &nvoffFlag, sizeof(nvoffFlag))) {
++        gNvOffBootArg = 1u;
++    }
+     UInt32 want = 0;
+     if (!PE_parse_boot_argn("s0ar", &want, sizeof(want))) want = 0;
+     UInt32 bootFull = 0;
+@@ -1934,6 +2115,7 @@
+     }
+ 
+     fPepDev      = locatePepDevice();
++    gPepDevPtr   = fPepDev;
+     gPepDevFound = fPepDev ? 1u : 0u;
+ 
+     /* 只读探针 1：AMD iGPU 1002:13C0 与 ACP 1022:15E2 PCI PMCSR 定位 */
+@@ -1951,6 +2133,8 @@
+             gPmcMap  = mapPhysicalPage((IOPhysicalAddress)gPmcPhys, &pPmc);
+             gPmcBase = (volatile uint8_t *)pPmc;
+             if (gPmcBase != nullptr) {
++                gGfxSmuPmcProbe = pmc_read32(GFX_SMU_OFF_RSP);
++                gGfxSmuSmnProbe = smn_read32(GFX_SMU_SMN_RSP);
+                 uint32_t ver = 0;
+                 if (smu_send_cmd(AMD_PMC_MSG_GET_SMU_VER, 0u, &ver)) {
+                     gSmuVer = ver;
+@@ -2000,6 +2184,8 @@
+     sysctl_register_oid(&sysctl__kern_s0halt_lidwake);
+     sysctl_register_oid(&sysctl__kern_s0halt_lowp);
+     sysctl_register_oid(&sysctl__kern_s0halt_fixcbase);
++    sysctl_register_oid(&sysctl__kern_s0halt_gfxoff);
++    sysctl_register_oid(&sysctl__kern_s0halt_dgpu_off);
+     sysctl_register_oid(&sysctl__kern_s0halt_cstates);
+     fSysctlRegistered = true;
+ 
+@@ -2046,10 +2232,11 @@
+     setProperty("IOPlatformActiveAction",  0x8000, 32);
+     setProperty("IOPlatformWakeAction",    0x8000, 32);
+ 
+-    IOLog("SleepHalt v2.10.0: reg=%u mode=%u slc3=%u max_ms=%u gpupwr=%u fanoff=%u lidwake=%u lowp=%u fixcb=%u nobm=%u start_cpu=%u cbase=0x%llx ccfg=0x%llx\n",
++    IOLog("SleepHalt v2.12.0: reg=%u mode=%u slc3=%u max_ms=%u gpupwr=%u fanoff=%u lidwake=%u lowp=%u fixcb=%u nobm=%u nvoff=%u gfxp=%x/%x start_cpu=%u cbase=0x%llx ccfg=0x%llx\n",
+           (unsigned)gRegistered, (unsigned)gMode, (unsigned)gEnableSlaveC3, (unsigned)gMaxMs,
+           (unsigned)gEnableGpuPwr, (unsigned)gEnableFanOff, (unsigned)gEnableLidWake,
+-          (unsigned)gEnableLowP, (unsigned)gEnableFixCbase, (unsigned)gEnableNoBmRld, (unsigned)gStartCpu,
++          (unsigned)gEnableLowP, (unsigned)gEnableFixCbase, (unsigned)gEnableNoBmRld,
++          (unsigned)gNvOffBootArg, (unsigned)gGfxSmuPmcProbe, (unsigned)gGfxSmuSmnProbe, (unsigned)gStartCpu,
+           (unsigned long long)gMsrCstateBase, (unsigned long long)gMsrCstateCfg);
+ 
+     registerService();
+@@ -2064,6 +2251,8 @@
+     }
+     if (fSysctlRegistered) {
+         sysctl_unregister_oid(&sysctl__kern_s0halt_cstates);
++        sysctl_unregister_oid(&sysctl__kern_s0halt_dgpu_off);
++        sysctl_unregister_oid(&sysctl__kern_s0halt_gfxoff);
+         sysctl_unregister_oid(&sysctl__kern_s0halt_fixcbase);
+         sysctl_unregister_oid(&sysctl__kern_s0halt_lowp);
+         sysctl_unregister_oid(&sysctl__kern_s0halt_lidwake);
+@@ -2090,6 +2279,7 @@
+         sysctl_unregister_oid(&sysctl__kern_s0halt_status);
+         fSysctlRegistered = false;
+     }
++    gPepDevPtr = nullptr;
+     if (fPepDev)     { fPepDev->release(); fPepDev = nullptr; }
+     if (gHpetMap)    { gHpetBase = nullptr; gHpetMap->release(); gHpetMap = nullptr; }
+     if (gFchMap)     { gFchBase = nullptr; gFchMap->release(); gFchMap = nullptr; }

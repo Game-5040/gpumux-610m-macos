@@ -1,0 +1,443 @@
+diff --git a/scripts/build-mac.sh b/scripts/build-mac.sh
+index 455f534..6556f66 100755
+--- a/scripts/build-mac.sh
++++ b/scripts/build-mac.sh
+@@ -38,7 +38,7 @@ KFLAGS="-arch x86_64 -mmacosx-version-min=10.15 -mkernel -nostdinc -fno-builtin
+ CXXFLAGS="$KFLAGS -std=gnu++17 -fapple-kext -nostdinc++ -fno-rtti -fno-exceptions -fno-use-cxa-atexit -mllvm -disable-atexit-based-global-dtor-lowering -DPRODUCT_NAME=RembrandtGfx -DMODULE_VERSION=0.1.0 -Wno-deprecated-declarations -Wno-inconsistent-missing-override"
+ 
+ cd "$SRC"
+-for f in kern_start mmio smu golden dmub display firmware probe vmwatch sleep usb4 umdpatch disklog vramcrc nvcopy; do
++for f in kern_start mmio smu golden dmub display firmware probe vmwatch sleep usb4 umdpatch disklog vramcrc nvcopy vtrim vramprof; do
+   echo "CXX $f.cpp"
+   clang++ $CXXFLAGS -c "$f.cpp" -o "$OBJ/$f.o"
+ done
+diff --git a/src/RembrandtGfx/Makefile b/src/RembrandtGfx/Makefile
+index 2306032..6c367dc 100644
+--- a/src/RembrandtGfx/Makefile
++++ b/src/RembrandtGfx/Makefile
+@@ -11,7 +11,7 @@ KFLAGS := -target x86_64-apple-macos10.15 -mkernel -nostdinc -fno-builtin -fno-c
+ CXXFLAGS := $(KFLAGS) -std=c++17 -fapple-kext -nostdlib -fno-rtti -fno-exceptions \
+             -fno-use-cxa-atexit -mllvm -disable-atexit-based-global-dtor-lowering \
+             -DPRODUCT_NAME=$(NAME) -DMODULE_VERSION=$(VER) -Wno-deprecated-declarations
+-OBJS   := kern_start.o mmio.o smu.o golden.o dmub.o display.o firmware.o probe.o vmwatch.o sleep.o usb4.o umdpatch.o disklog.o vramcrc.o nvcopy.o fw.o plugin_start.o info.o
++OBJS   := kern_start.o mmio.o smu.o golden.o dmub.o display.o firmware.o probe.o vmwatch.o sleep.o usb4.o umdpatch.o disklog.o vramcrc.o nvcopy.o vtrim.o vramprof.o fw.o plugin_start.o info.o
+ KEXT   := $(NAME).kext/Contents
+ 
+ all: $(KEXT)/MacOS/$(NAME)
+diff --git a/src/RembrandtGfx/disklog.cpp b/src/RembrandtGfx/disklog.cpp
+index 3eb40a3..1dc6537 100644
+--- a/src/RembrandtGfx/disklog.cpp
++++ b/src/RembrandtGfx/disklog.cpp
+@@ -390,6 +390,32 @@ void diskLogSync(unsigned ms) {
+ void keepPanic() { stallPanic(*gMsgbufp, 0); }
+ 
+ 
++bool rmbFileRead(const char *path, char *buf, size_t n, int64_t *mtime) {
++	if (buf && n)
++		buf[0] = 0;
++	vfs_context_t ctx = vfs_context_create(nullptr);
++	vnode_t vp = nullptr;
++	if (vnode_open(path, FREAD, 0, 0, &vp, ctx)) {
++		vfs_context_rele(ctx);
++		return false;
++	}
++	if (mtime) {
++		struct vnode_attr va;
++		VATTR_INIT(&va);
++		VATTR_WANTED(&va, va_modify_time);
++		*mtime = vnode_getattr(vp, &va, ctx) ? 0 : va.va_modify_time.tv_sec;
++	}
++	if (buf && n > 1) {
++		int resid = 0;
++		if (!vn_rdwr(UIO_READ, vp, buf, static_cast<int>(n - 1), 0, UIO_SYSSPACE, IO_NOAUTH, vfs_context_ucred(ctx),
++				&resid, vfs_context_proc(ctx)))
++			buf[n - 1 - resid] = 0;
++	}
++	vnode_close(vp, FREAD, ctx);
++	vfs_context_rele(ctx);
++	return true;
++}
++
+ void diskLogStart(KernelPatcher &patcher) {
+ 	if (checkKernelArgument("-rmbnodisklog"))
+ 		return;
+diff --git a/src/RembrandtGfx/firmware.cpp b/src/RembrandtGfx/firmware.cpp
+index 96c30d0..e5568ee 100644
+--- a/src/RembrandtGfx/firmware.cpp
++++ b/src/RembrandtGfx/firmware.cpp
+@@ -158,6 +158,8 @@ uint64_t wrapPspPowerDown(uint64_t psp, uint64_t flags, uint64_t c, uint64_t d,
+ 		gartSave();
+ 	}
+ 	vramCrcStep("psp-sleep");
++	if (checkKernelArgument("-rmballowgfxoff"))
++		smuAllowGfxOff("psp-sleep");
+ 	return r;
+ }
+ 
+diff --git a/src/RembrandtGfx/kern_start.cpp b/src/RembrandtGfx/kern_start.cpp
+index a869c1b..c03dd7f 100644
+--- a/src/RembrandtGfx/kern_start.cpp
++++ b/src/RembrandtGfx/kern_start.cpp
+@@ -114,6 +114,8 @@ static uint64_t wrap_vbs_hw_init(uint64_t vbs, uint64_t b, uint64_t c, uint64_t
+ static uint64_t wrap_psp_power_up_event(uint64_t psp, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
+ 	if (gWakePost) {
+ 		gWakePost = false;
++		if (checkKernelArgument("-rmballowgfxoff"))
++			smuDisallowGfxOff("wake-psp");
+ 		vramCrcStep("wake start");
+ 		uint32_t before = mmioRead(0x63db);
+ 		if (checkKernelArgument("-rmbnowakepost") || !gVbs || !org_vbs_post) {
+@@ -979,6 +981,8 @@ static kmod_info_t **gKmods;
+ static bool hooked[arrsize(kexts)];
+ static mach_vm_address_t orgOSKextStart;
+ 
++kmod_info_t *rmbKmodList() { return gKmods ? *gKmods : nullptr; }
++
+ static void routePciDevid(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size);
+ 
+ // Bare metal: every async USB transfer (control/bulk/interrupt) completes only at the next MFINDEX
+@@ -1104,7 +1108,7 @@ static bool gDevidLogged, gRevisionLogged;
+ // reports revision 02, absent from Navi 23's table; its c7 row has the same capability payload
+ // as the other Navi 23 rows. Keep the existing identity consistent across config-read widths.
+ static bool isTargetGpu(uint16_t devid) {
+-	return devid == 0x164e || devid == 0x1681;
++	return devid == 0x164e || devid == 0x13c0 || devid == 0x1681;
+ }
+ 
+ static uint32_t rembrandtPciRevision(void *dev, uint64_t off, uint32_t value) {
+@@ -1139,7 +1143,7 @@ static uint16_t wrapPciRead16(void *dev, uint64_t off) {
+ 
+ static uint32_t wrapPciRead32(void *dev, uint64_t off) {
+ 	auto v = FunctionCast(wrapPciRead32, orgPciRead32)(dev, off);
+-	if (off == kIOPCIConfigVendorID && (v == 0x164e1002 || v == 0x16811002)) {
++	if (off == kIOPCIConfigVendorID && (v == 0x164e1002 || v == 0x13c01002 || v == 0x16811002)) {
+ 		if (!gDevidLogged)
+ 			gDevidLogged = true, LOG("pcidevid: config read32 %08x -> 73ff1002", v);
+ 		v = 0x73ff1002;
+@@ -1219,6 +1223,7 @@ static void pluginStart() {
+ 		sleepRoute(patcher);
+ 		umdRoute(patcher);
+ 		diskLogStart(patcher);
++		vramTrimStart();
+ 		ptScanInit(patcher);
+ 	});
+ }
+diff --git a/src/RembrandtGfx/probe.cpp b/src/RembrandtGfx/probe.cpp
+index cbbcff2..1094d36 100644
+--- a/src/RembrandtGfx/probe.cpp
++++ b/src/RembrandtGfx/probe.cpp
+@@ -9,6 +9,7 @@
+ extern "C" unsigned int ml_phys_read_64(addr64_t paddr64);
+ 
+ volatile bool gKiqSleepSkip;
++volatile bool gHwAllocationsEnabled;
+ 
+ namespace {
+ 
+@@ -82,6 +83,8 @@ uint64_t wrapInitVRAMInfo(uint64_t self, uint64_t b, uint64_t c, uint64_t d, uin
+ uint64_t wrapEnableAllocations(uint64_t self, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
+ 	dumpHWMem("enableAllocations", self);
+ 	auto r = reinterpret_cast<Fn6>(orgEnableAllocations)(self, b, c, d, e, f);
++	if (r & 0xFF)
++		gHwAllocationsEnabled = true;
+ 	LOG("enableAllocations = %llx", r & 0xFF);
+ 	vmWatchStart();
+ 	return r;
+@@ -1234,5 +1237,11 @@ void probeRouteAccel(KernelPatcher &patcher, size_t index, mach_vm_address_t add
+ 		patcher.clearError();
+ 		LOG("submitscan: page-table census around the first user command buffer");
+ 	}
++	vramProfRoute(patcher, index, address, size);
+ 	LOG("accel probes installed");
+ }
++
++void vramProfGetAllocLow(uint32_t &events, uint32_t &saved) {
++	events = __atomic_load_n(&gAllocLowEvents, __ATOMIC_RELAXED);
++	saved = __atomic_load_n(&gAllocLowSuccesses, __ATOMIC_RELAXED);
++}
+diff --git a/src/RembrandtGfx/rmb.hpp b/src/RembrandtGfx/rmb.hpp
+index b5c9705..aefd711 100644
+--- a/src/RembrandtGfx/rmb.hpp
++++ b/src/RembrandtGfx/rmb.hpp
+@@ -7,6 +7,7 @@
+ #include <Headers/kern_patcher.hpp>
+ #include <IOKit/IOMessage.h>
+ #include <IOKit/pwr_mgt/IOPM.h>
++#include <mach/kmod.h>
+ 
+ // Kernel printf reaches the serial port (boot-arg serial=3) for the whole boot; IOLog stops being
+ // mirrored there once os_log takes over, and kprintf only works early.
+@@ -33,6 +34,8 @@ void smnWrite(uint32_t byteAddr, uint32_t value);
+ void applyGcGolden();
+ void haltGfxEngines(const char *why);
+ void smuExitReset(const char *tag);
++void smuAllowGfxOff(const char *when);
++void smuDisallowGfxOff(const char *when);
+ void startGoldenGuard();
+ void diskLogStart(KernelPatcher &patcher);
+ void dumpAmdMca();
+@@ -161,3 +164,26 @@ void umdRoute(KernelPatcher &patcher);
+ void nvCopyPatch(mach_vm_address_t address, size_t size);  // nvcopy.cpp: NullMoth copy loop
+ void nvRemovablePatch(mach_vm_address_t address, size_t size);  // nvcopy.cpp: mark NVAccel isRemovable=1
+ void nvHotplugWatchStart();  // nvcopy.cpp: auto-arm NVRM/NVAccel on external FB publish
++
++// vtrim.cpp + vramprof.cpp: Phase A1 VRAM orphan trim & read-only residency profiler.
++extern volatile bool gHwAllocationsEnabled;
++kmod_info_t *rmbKmodList();
++bool rmbFileRead(const char *path, char *buf, size_t n, int64_t *mtime);
++struct VtrimSnap {
++	bool active, enabled;
++	uint32_t reserveMb, passes, pruned, busy, skipped, pressure;
++	uint64_t totalB, freeB, orphanB, freedB, maxHoldUs;
++};
++void vramTrimStart();
++void vramTrimSnap(VtrimSnap &out);
++void vramProfRoute(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size);
++void vramProfGetAllocLow(uint32_t &events, uint32_t &saved);
++struct SmuClkSnap {
++	bool ready;
++	bool smn;
++	uint32_t minMhz;
++	uint32_t curMhz;
++	uint32_t lastResp;
++	uint32_t lastArg;
++};
++void smuClkSnap(SmuClkSnap &out);
+diff --git a/src/RembrandtGfx/smu.cpp b/src/RembrandtGfx/smu.cpp
+index 6a13888..b072065 100644
+--- a/src/RembrandtGfx/smu.cpp
++++ b/src/RembrandtGfx/smu.cpp
+@@ -7,6 +7,11 @@
+ 
+ #include "rmb.hpp"
+ #include <IOKit/IOLib.h>
++#include <IOKit/IOLocks.h>
++#include <libkern/sysctl.h>
++#include <sys/sysctl.h>
++
++extern "C" boolean_t PE_parse_boot_argn(const char *arg_string, void *arg_ptr, int max_arg);
+ 
+ namespace {
+ 
+@@ -24,8 +29,18 @@ bool gUseSmn = true;  // Raphael SMN mailbox accessed via PCIE_INDEX2/PCIE_DATA2
+ uint32_t PPSMC_MSG_TestMessage = 0x01;
+ uint32_t PPSMC_MSG_GetSmuVersion = 0x02;
+ uint32_t PPSMC_MSG_GfxDeviceDriverReset = 0x0A;
++uint32_t PPSMC_MSG_GetGfxclkFrequency = 0x0F;
++uint32_t PPSMC_MSG_SetSoftMaxGfxClk = 0x14;
++uint32_t PPSMC_MSG_SetHardMinGfxClk = 0x15;
++uint32_t PPSMC_MSG_AllowGfxOff = 0x16;
+ uint32_t PPSMC_MSG_DisallowGfxOff = 0x17;
+ 
++IOLock *gSmuLock;
++volatile bool gSmuReady;
++int gGfxClkMinMhz = 0;  // 0 = stock DPM (400 MHz min); 400..2200 = SMU SetHardMinGfxClk floor
++uint32_t gSmuLastResp, gSmuLastArg;
++bool gSmuSysctlReg;
++
+ static uint32_t smuRead(uint32_t reg) {
+ 	return gUseSmn ? smnRead(reg << 2) : mmioRead(reg);
+ }
+@@ -48,7 +63,7 @@ bool waitResp(uint32_t &resp, int ms = 1000) {
+ }
+ 
+ // Returns the PMFW response (1 = OK); the result argument is read back into arg.
+-uint32_t sendMsg(uint32_t msg, uint32_t &arg, int ms = 1000) {
++uint32_t sendMsgLocked(uint32_t msg, uint32_t &arg, int ms = 1000) {
+ 	uint32_t resp;
+ 	if (!waitResp(resp)) {
+ 		LOG("smu: mailbox busy before msg %#x", msg);
+@@ -65,6 +80,49 @@ uint32_t sendMsg(uint32_t msg, uint32_t &arg, int ms = 1000) {
+ 	return resp;
+ }
+ 
++uint32_t sendMsg(uint32_t msg, uint32_t &arg, int ms = 1000) {
++	if (gSmuLock) IOLockLock(gSmuLock);
++	uint32_t resp = sendMsgLocked(msg, arg, ms);
++	if (gSmuLock) IOLockUnlock(gSmuLock);
++	return resp;
++}
++
++// Phase A3: apply SMU 13.0.5 GFXCLK min floor (0 -> restore 400 MHz stock floor; 400..2200 -> MHz).
++bool applyGfxClkMin(uint32_t mhz, const char *why) {
++	if (!gSmuReady || !gUseSmn || !mmioAvailable())
++		return false;
++	uint32_t floorMhz = (mhz == 0) ? 400u : (mhz < 400u ? 400u : (mhz > 2200u ? 2200u : mhz));
++	if (gSmuLock) IOLockLock(gSmuLock);
++	if (mhz > 0) {
++		uint32_t maxArg = 2200u;
++		sendMsgLocked(PPSMC_MSG_SetSoftMaxGfxClk, maxArg, 500);
++	}
++	uint32_t arg = floorMhz;
++	uint32_t resp = sendMsgLocked(PPSMC_MSG_SetHardMinGfxClk, arg, 500);
++	gSmuLastResp = resp;
++	gSmuLastArg = arg;
++	if (gSmuLock) IOLockUnlock(gSmuLock);
++	LOG("smuclk(%s): SetHardMinGfxClk(%u MHz) resp=%u arg=%#x", why, floorMhz, resp, arg);
++	return resp == 1;
++}
++
++int sysctlGfxClkMin SYSCTL_HANDLER_ARGS {
++	int val = __atomic_load_n(&gGfxClkMinMhz, __ATOMIC_RELAXED);
++	int err = sysctl_handle_int(oidp, &val, 0, req);
++	if (err || !req->newptr)
++		return err;
++	if (val < 0) val = 0;
++	if (val > 0 && val < 400) val = 400;
++	if (val > 2200) val = 2200;
++	__atomic_store_n(&gGfxClkMinMhz, val, __ATOMIC_RELAXED);
++	if (gSmuReady && gUseSmn)
++		applyGfxClkMin(static_cast<uint32_t>(val), "sysctl");
++	return 0;
++}
++
++SYSCTL_PROC(_debug, OID_AUTO, rmb_gfxclk_min_mhz, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_KERN,
++            nullptr, 0, sysctlGfxClkMin, "I", "RembrandtGfx SMU 13.0.5 GFXCLK hard min MHz (0=stock 400, 400..2200)");
++
+ uint8_t gContext[0x100];  // opaque handle handed back to TTL
+ 
+ const char *const opNames[] {
+@@ -121,12 +179,15 @@ uint64_t smuSwInit(uint64_t in, uint64_t out, uint64_t, uint64_t, uint64_t, uint
+ 		RegArg = MP1Base + 0x292;
+ 		RegResp = MP1Base + 0x29a;
+ 		PPSMC_MSG_GfxDeviceDriverReset = 0x11;
++		PPSMC_MSG_AllowGfxOff = 0x19;
+ 		PPSMC_MSG_DisallowGfxOff = 0x1A;
+ 		arg = 0;
+ 		resp = sendMsg(PPSMC_MSG_GetSmuVersion, arg);
+ 	}
+ 	LOG("smu_sw_init: PMFW version %u.%u.%u (resp %u, smn=%d, msg=%#x)",
+ 		(arg >> 16) & 0xFF, (arg >> 8) & 0xFF, arg & 0xFF, resp, gUseSmn ? 1 : 0, RegMsg);
++	if (resp == 1)
++		gSmuReady = true;
+ 
+ 	// The APU keeps GC/SDMA/CP state across VM runs (and from the host driver): active HQDs, a wedged
+ 	// KIQ, latched errors. Reset the GFX engines the way Linux does on Rembrandt (yellow_carp_mode2_reset)
+@@ -155,6 +216,9 @@ uint64_t smuHwInit(uint64_t handle, uint64_t in, uint64_t out, uint64_t, uint64_
+ 		return 1;
+ 	// Keep GFX powered while the PSP/RLC/GC bring-up below us pokes its registers.
+ 	disableGfxOff("smu_hw_init");
++	int bootMin = __atomic_load_n(&gGfxClkMinMhz, __ATOMIC_RELAXED);
++	if (bootMin >= 400 && bootMin <= 2200)
++		applyGfxClkMin(static_cast<uint32_t>(bootMin), "boot");
+ 	applyGcGolden();
+ 	startGoldenGuard();
+ 	dmubPollerStart();
+@@ -209,7 +273,47 @@ void smuExitReset(const char *tag) {
+ 	    mmioRead(0x1260 + 0x0da4), mmioRead(0x1260 + 0x0f48), smuRead(RegResp));
+ }
+ 
++void smuAllowGfxOff(const char *when) {
++	if (__atomic_load_n(&gGfxClkMinMhz, __ATOMIC_RELAXED) > 400)
++		applyGfxClkMin(0, "pre-sleep");
++	uint32_t arg = 0;
++	auto resp = sendMsg(PPSMC_MSG_AllowGfxOff, arg, 1000);
++	LOG("%s: AllowGfxOff(0x%x) resp %u arg %#x", when, PPSMC_MSG_AllowGfxOff, resp, arg);
++}
++
++void smuDisallowGfxOff(const char *when) {
++	disableGfxOff(when);
++	int want = __atomic_load_n(&gGfxClkMinMhz, __ATOMIC_RELAXED);
++	if (want >= 400 && want <= 2200)
++		applyGfxClkMin(static_cast<uint32_t>(want), "wake");
++}
++
++void smuClkSnap(SmuClkSnap &out) {
++	out.ready = gSmuReady;
++	out.smn = gUseSmn;
++	out.minMhz = static_cast<uint32_t>(__atomic_load_n(&gGfxClkMinMhz, __ATOMIC_RELAXED));
++	out.curMhz = 0;
++	out.lastResp = gSmuLastResp;
++	out.lastArg = gSmuLastArg;
++	if (gSmuReady && gUseSmn && mmioAvailable()) {
++		uint32_t arg = 0;
++		if (sendMsg(PPSMC_MSG_GetGfxclkFrequency, arg, 100) == 1)
++			out.curMhz = arg;
++	}
++}
++
+ void smuRoute(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
++	if (!gSmuLock)
++		gSmuLock = IOLockAlloc();
++	int argClk = 0;
++	if (PE_parse_boot_argn("rmbgfxclk", &argClk, sizeof(argClk))) {
++		if (argClk >= 400 && argClk <= 2200)
++			gGfxClkMinMhz = argClk;
++	}
++	if (!gSmuSysctlReg) {
++		sysctl_register_oid(&sysctl__debug_rmb_gfxclk_min_mhz);
++		gSmuSysctlReg = true;
++	}
+ 	KernelPatcher::RouteRequest requests[] {
+ 		{"_smu_sw_init", smuSwInit},
+ 		{"_smu_hw_init", smuHwInit},
+diff --git a/src/RembrandtGfx/umdpatch.cpp b/src/RembrandtGfx/umdpatch.cpp
+index 30cddad..753e528 100644
+--- a/src/RembrandtGfx/umdpatch.cpp
++++ b/src/RembrandtGfx/umdpatch.cpp
+@@ -72,10 +72,24 @@ const uint8_t aboutPat2[15] {
+ constexpr size_t aboutPatStride = 0x45;
+ const uint8_t nop6[6] {0x90, 0x90, 0x90, 0x90, 0x90, 0x90};
+ 
+-bool gDoXor, gDoPcAlloc, gDoDpd, gDoAboutDual;
++// 5. QuartzCore non-Apple-Silicon 128-pass synchronous finish() wall bypass:
++//    CA::OGL::new_metal_context sets 0xe38(%r15) = 0x80 (128) when appleGPUFamily <= 3,
++//    forcing MetalContext::set_surface to call finish() -> waitUntilCompleted every 128 offscreen
++//    render passes (observed blocking 77% of ws_main_thread CGXUpdateDisplay in Tahoe Stage Manager).
++//    Zeroing the immediate (0x80 -> 0x00) makes set_surface fall through to Apple's native
++//    0x3f8 = 64 async flush(true) path, matching Apple Silicon while keeping explicit finish() intact.
++//    Opt-out: `-rmbnoqcasync`.
++const uint8_t qcSyncPat[31] {
++    0x41, 0x83, 0xbf, 0x78, 0x0f, 0x00, 0x00, 0x03, 0x7f, 0x15, 0x41, 0xf6, 0x87, 0x35, 0x0e, 0x00,
++    0x00, 0x04, 0x75, 0x0b, 0x41, 0xc7, 0x87, 0x38, 0x0e, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00,
++};
++constexpr size_t qcSyncImmOff = 27;
++const uint8_t qcZero[1] {0x00};
++
++bool gDoXor, gDoPcAlloc, gDoDpd, gDoAboutDual, gDoQcAsync;
+ mach_vm_address_t orgCsValidateRange;
+ mach_vm_address_t orgCsValidatePage;
+-uint32_t gXorPatched, gPcAllocPatched, gDpdPatched, gAboutDualPatched;
++uint32_t gXorPatched, gPcAllocPatched, gDpdPatched, gAboutDualPatched, gQcAsyncPatched;
+ 
+ bool writeBytes(uint8_t *at, const uint8_t *rep, size_t len) {
+ 	if (MachInfo::setKernelWriting(true, KernelPatcher::kernelWriteLock) != KERN_SUCCESS)
+@@ -169,6 +183,17 @@ void patchPage(memory_object_offset_t fileOff, const void *data, size_t size) {
+ 				    (unsigned long long)(fileOff + o), gAboutDualPatched);
+ 		}
+ 	}
++
++	// 5. QuartzCore 128-pass sync finish() wall -> 0 (native 64-pass async flush)
++	if (gDoQcAsync && size >= sizeof(qcSyncPat)) {
++		for (size_t o = 0, end = size - sizeof(qcSyncPat); o <= end; o++) {
++			if (p[o] != 0x41 || memcmp(p + o, qcSyncPat, sizeof(qcSyncPat)))
++				continue;
++			if (writeBytes(p + o + qcSyncImmOff, qcZero, sizeof(qcZero)) && ++gQcAsyncPatched <= 8)
++				LOG("umd: QuartzCore new_metal_context 0xe38 0x80 -> 0x00 (file off 0x%llx, #%u)",
++				    (unsigned long long)(fileOff + o + qcSyncImmOff), gQcAsyncPatched);
++		}
++	}
+ }
+ 
+ boolean_t wrapCsValidateRange(void *vp, memory_object_t pager, memory_object_offset_t off, const void *data,
+@@ -194,7 +219,8 @@ void umdRoute(KernelPatcher &patcher) {
+ 	gDoPcAlloc = !checkKernelArgument("-rmbnopcalloc7e");
+ 	gDoDpd = !checkKernelArgument("-rmbnodpdpatch");
+ 	gDoAboutDual = !checkKernelArgument("-rmbnoaboutdualgpu");
+-	if (!gDoXor && !gDoPcAlloc && !gDoDpd && !gDoAboutDual)
++	gDoQcAsync = !checkKernelArgument("-rmbnoqcasync");
++	if (!gDoXor && !gDoPcAlloc && !gDoDpd && !gDoAboutDual && !gDoQcAsync)
+ 		return;
+ 	KernelPatcher::RouteRequest req[] {
+ 		{"_cs_validate_page", wrapCsValidatePage, orgCsValidatePage},
+@@ -203,7 +229,8 @@ void umdRoute(KernelPatcher &patcher) {
+ 	if (!patcher.routeMultipleLong(KernelPatcher::KernelID, req, arrsize(req)))
+ 		LOG("umd: failed to route cs_validate_page/range (err %d)", patcher.getError());
+ 	else
+-		LOG("umd: page patches installed (xor0=%u pcAlloc7e=%u dpdGmux=%u aboutDual=%u)",
+-		    gDoXor ? 1u : 0u, gDoPcAlloc ? 1u : 0u, gDoDpd ? 1u : 0u, gDoAboutDual ? 1u : 0u);
++		LOG("umd: page patches installed (xor0=%u pcAlloc7e=%u dpdGmux=%u aboutDual=%u qcAsync=%u)",
++		    gDoXor ? 1u : 0u, gDoPcAlloc ? 1u : 0u, gDoDpd ? 1u : 0u, gDoAboutDual ? 1u : 0u,
++		    gDoQcAsync ? 1u : 0u);
+ 	patcher.clearError();
+ }
