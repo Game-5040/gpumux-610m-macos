@@ -42,7 +42,7 @@
 | 优化项 | 所在文件 | 实机对比数据 |
 | :--- | :--- | :--- |
 | **Fire Range `1002:13C0` 支持** | `kern_start.cpp` | Ryzen 9 9955HX 核显原生识别并伪装 `0x73ff` |
-| **`QuartzCore` 128-Pass 同步墙 1 字节修复**（opt-out `-rmbnoqcasync`） | `umdpatch.cpp` | 台前调度 4 s `sample WindowServer`：**`waitUntilCompleted: 2,002 → 0`（-100%）**、`CARenderOGLRenderDisplayWithOptions: 2,349 → 504`（**4.7× 提速**）、`CGXUpdateDisplay: 77.6% → 32.4%` |
+| **`QuartzCore` 128-Pass 同步墙 1 字节修复**（**macOS 26 默认 `-rmbnoqcasync` 关闭**） | `umdpatch.cpp` | 台前调度 4 s 采样 `waitUntilCompleted: 2,002 → 0`（4.7× 提速）；**但 macOS 26 `os.dmgs1` 封存卷 16 KB APFS 校验会因原地改 `QuartzCore + 0x258ce4` 导致相邻页 `CAML::Context::push (+0x25a76e)` 触发 `EBADMSG (94)` / Safari `SIGBUS`**，故 `gpumux.sh` 默认附加 `-rmbnoqcasync` 保障零崩溃（详见 `docs/FINDINGS.md`） |
 | **SMU 13.0.5 锁底频 `SetHardMinGfxClk (0x15)`**（`rmbgfxclk=1800`） | `smu.cpp` | `resp=1` 实频 `1800–2200 MHz`；4 层 `2880×1800` 合成 **`8.43 ms → 5.25 ms`（190.5 fps）**，13-tap 液态玻璃模糊 **`17.56 ms → 8.16 ms`（122.5 fps）** |
 | **512 MB 显存池治理：`vtrim` + 仅 `0x40` GART 溢出**（`rmbgttspill=1 rmbgttthresh=200`） | `vtrim.cpp` + `vramprof.cpp` | 仅在活体 VRAM 超 200 MB 时对 `0x40`（`canFallback=1` 渲染目标/缓冲）走苹果原生 `fallback()` 分流至 6 GB GART，累计溢出 16+ GB `fail=0`；**严格排除 `0xC0` (`IOSurface`) 彻底根治图标重复串图 Bug** |
 | **外科手术式 PAT `PA6=WB` 补丁**（保留 `PA2/3/7=UC`） | `gpumux.sh` (`Kernel->Patch`) | 裸带宽实测 VRAM `28.2 GB/s`、GART `26.8 GB/s`，同时不破坏 NullMoth `NVRM` BAR0/BAR1 MMIO |

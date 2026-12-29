@@ -503,6 +503,7 @@ rmb_common = [
     "-rmbnos3mode2", "-rmbnos3psp",
     "-rmbnolinkwatch", "-rmbnopresdiag",
     "-rmbnodisklog",
+    "-rmbnoqcasync",  # 避免 cs_validate_page 原地改 QuartzCore 污染 os.dmgs1 16KB 块导致 Safari SIGBUS
     "rmbgfxclk=1800", "rmbgttspill=1", "rmbgttthresh=200",
 ]
 if target == "hybrid":
@@ -584,7 +585,7 @@ dgpu_dp = dp.get(dgpu_path, {})
 if target == "igpu":
     assert len(rmb) == 1 and len(weg) == 0 and len(gtp) == 0 and len(pnlf) == 1 and len(doff) == 0
     assert "-nvoff" in ba and "iognotifyto=10" in ba and "nvfb=1" not in ba and "nvaccel=1" not in ba and "nvrmacpibl=1" not in ba
-    assert "-rmbnos3mode2" in ba and "-rmbnos3psp" in ba and "-rmbnodisklog" in ba and "-rmballowgfxoff" not in ba
+    assert "-rmbnos3mode2" in ba and "-rmbnos3psp" in ba and "-rmbnodisklog" in ba and "-rmbnoqcasync" in ba and "-rmballowgfxoff" not in ba
     assert "PciRoot(0x0)/Pci(0x8,0x1)/Pci(0x0,0x0)" in dp
     assert dgpu_dp.get("AAPL,iokit-ignore-ndrv") == bytes.fromhex("01000000")
     assert dgpu_dp.get("class-code") == bytes.fromhex("ffffffff")
@@ -593,7 +594,7 @@ if target == "igpu":
 elif target == "hybrid":
     assert len(rmb) == 1 and len(weg) == 0 and len(gtp) == 1 and len(pnlf) == 1 and len(doff) == 0
     assert "-nvoff" not in ba and "nvfb=1" in ba and "nvaccel=1" in ba and "nmxaudio=0" in ba
-    assert "-rmbnos3mode2" in ba and "-rmbnos3psp" in ba and "-rmbnodisklog" in ba and "-rmballowgfxoff" not in ba
+    assert "-rmbnos3mode2" in ba and "-rmbnos3psp" in ba and "-rmbnodisklog" in ba and "-rmbnoqcasync" in ba and "-rmballowgfxoff" not in ba
     assert "PciRoot(0x0)/Pci(0x8,0x1)/Pci(0x0,0x0)" in dp
     assert not any(k in dgpu_dp for k in dgpu_hide_keys), "Hybrid 模式残留 PEGP@0 隐藏属性"
     assert "rmbgttspill=1" in ba and "rmbgttthresh=200" in ba and "nvrmacpibl=1" not in ba

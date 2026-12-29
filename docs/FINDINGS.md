@@ -18,6 +18,7 @@
 | **核显 610M 注入 `CFG_LINK_FIXED_MAP=1`** | 冷启动永久黑屏（无画面）；日志实锤 `AGDP ModesetCallback #2` 返回 `1:1:0` → `notifyModeSet() Invalid return handle: 0` → `MemoryMapFramebuffer (0xe00002c2)` | 本机无 Apple 原厂 AMD GOP，注入后 `initializeFixedDisplayBinding()` 抢先静态绑定 `FB:0` 并导致 `detectDisplayOnLink`/`handleHotPlug` 跳过 AGDC `Event:Notify [8]`；内屏上线后本就已是 `isBuiltIn=YES`，严禁注入 |
 | **屏蔽 `ChangeWakeProbe [80]`（A3.13）试图消醒后黑闪** | 清除了 `ChangeWakeProbe [80]` 事件，但醒后 ~550 ms 黑闪照旧 | 真正触发 `displaypolicyd` 醒后下线 `FB[0]` 的是 `No_Media_Mode exit` → `checkLink` 报 `FEC enabled but not running`（见下文 2.4 节） |
 | **在核显激活态给 `06:00.0` 强写 `PMCSR=3 (D3hot)`** | `igpu` 模式刚进 `IOPlatformSleepAction` 即无 panic 硬件重启 | `AMDRadeonX6000` 正在驱动 `06:00.0` 时由外部强清 BME 并置 D3hot 触发 AMD SoC Sync Flood；`SleepHalt v2.12.1` 默认关闭 `gEnableIgpuD3` 后彻底消失 |
+| **通过 `cs_validate_page` 原地修改 macOS 26 `dyld_shared_cache` 中的 `QuartzCore`（`qcSyncPat`）** | 核显下 Safari 频繁 `EXC_BAD_ACCESS / SIGBUS` 崩溃在 **`QuartzCore + 0x25a76e`**（`CAML::Context::push`，6/6 份 `.ips` 完全一致），内核报 `os.dmgs1 Data hash mismatch for 16384 bytes at offset 221167616` → `error 94 (EBADMSG)` | `dyld_shared_cache_x86_64h` 位于 `UF_COMPRESSED` 封存卷 `os.dmgs1`（16 KB SHA-256 校验块）；原地改第 1 页 `QuartzCore + 0x258ce4` 会污染共享页缓存，导致同一 16 KB 块内第 3 页 `+0x25a000` 缺页校验失败。`gpumux.sh` 现默认加 `-rmbnoqcasync` 彻底根治 Safari 崩溃 |
 
 ---
 
