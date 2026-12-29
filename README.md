@@ -25,9 +25,9 @@
   - 通过 NVRAM 双态快照差量定位到 HP 8F06 BIOS F.03 官方 F10 仅变动 2 字节（`Setup+0x0dd`: `0x00↔0x01`，`AMD_PBS_SETUP+0x002`: `0x01↔0x02`）；
   - 实测 `AMD_PBS_SETUP` 在 `EndOfDxe` 后被锁定（`EFI_WRITE_PROTECTED 0x0008`），但 **`Setup+0x0dd` 返回 `EFI_SUCCESS` 100% 可写**，写入校验并 `ResetSystem(EfiResetCold)` 冷复位后，HP BIOS PEI/DXE 在 POST 阶段**自动同步 `AMD_PBS_SETUP+0x002` 并切换硬件 MUX**；
   - 驱动执行前**先删除 `\EFI\OC\gpumux.req`**，数学上杜绝重启死循环，全程日志落盘 `\EFI\OC\gpumux.log`。
-- **真·仅核显 0 W 物理断电（`SleepHalt` v2.12.0 + `com.shang.igpu-dgpu-off`）**：
-  - 配合 NullMoth 原生 `-nvoff`（`NVRM`/`NVRMFB`/`NVRMAGDC`/`NVAccel`/`NMXAudio` 全零附着）与禁用 `GPUTemp`；
-  - 进桌面后由 [`SleepHalt`](https://github.com/Game-5040/s0ix-sleep-macos) v2.12.0 的 `kern.s0halt_dgpu_off`（内置 `-nvoff` 硬安全门）严格按 PCIe 规范先对 `01:00.1` / `01:00.0` 清 BME/MSE 切入 **D3hot** 等 20 ms，再调用原厂 `\_SB.PEP.GPOF`（`PG00._OFF()`）物理切断供电轨；
+- **真·仅核显 0 W 物理断电（`SleepHalt` v2.12.1 + `com.shang.igpu-dgpu-off`）**：
+  - 配合 NullMoth 原生 `-nvoff`（`NVRM`/`NVRMFB`/`NVRMAGDC`/`NVAccel`/`NMXAudio` 全零附着）与禁用 `GPUTemp`，并在 `igpu` 模式下**隔离注入** `PEGP@0` 四项 Dortania 隐藏键（阻断孤儿 `IONDRVFramebuffer` 与开机 60 s `GPUWrangler` 等待；`discrete`/`hybrid` 切换时自动清除，防误屏蔽独显）；
+  - 进桌面后由 [`SleepHalt`](https://github.com/Game-5040/s0ix-sleep-macos) v2.12.1 的 `kern.s0halt_dgpu_off`（内置 `-nvoff` 硬安全门，`s0full=1` 默认关 `gEnableIgpuD3` 且 `GPOF` 增加 `VID==0x10DE` 守卫）严格按 PCIe 规范先对 `01:00.1` / `01:00.0` 清 BME/MSE 切入 **D3hot** 等 20 ms，再调用原厂 `\_SB.PEP.GPOF`（`PG00._OFF()`）物理切断供电轨；
   - 同步更新 `SSDT-LPS0.dsl` 在 `GPOF` 加入 `GSTA() == Zero` 守卫，保证合盖 S0ix 深睡醒来后不误拉起独显。
 - **开箱即用体验打磨**：
   - `Kernel -> Quirks -> SetApfsTrimTimeout = 0`：本机 NVMe 开机同步 TRIM 耗时从 **`14.50 秒` → `0.000000 秒`**；
@@ -46,6 +46,8 @@
 | **SMU 13.0.5 锁底频 `SetHardMinGfxClk (0x15)`**（`rmbgfxclk=1800`） | `smu.cpp` | `resp=1` 实频 `1800–2200 MHz`；4 层 `2880×1800` 合成 **`8.43 ms → 5.25 ms`（190.5 fps）**，13-tap 液态玻璃模糊 **`17.56 ms → 8.16 ms`（122.5 fps）** |
 | **512 MB 显存池治理：`vtrim` + 仅 `0x40` GART 溢出**（`rmbgttspill=1 rmbgttthresh=200`） | `vtrim.cpp` + `vramprof.cpp` | 仅在活体 VRAM 超 200 MB 时对 `0x40`（`canFallback=1` 渲染目标/缓冲）走苹果原生 `fallback()` 分流至 6 GB GART，累计溢出 16+ GB `fail=0`；**严格排除 `0xC0` (`IOSurface`) 彻底根治图标重复串图 Bug** |
 | **外科手术式 PAT `PA6=WB` 补丁**（保留 `PA2/3/7=UC`） | `gpumux.sh` (`Kernel->Patch`) | 裸带宽实测 VRAM `28.2 GB/s`、GART `26.8 GB/s`，同时不破坏 NullMoth `NVRM` BAR0/BAR1 MMIO |
+| **610M 连续 S0ix 睡眠/唤醒全通（A3.12）** | `firmware.cpp` + `display.cpp` + `SleepHalt v2.12.1` | 跳过 S0ix 态破坏性 PSP/TTL/HW 销毁与 DMCUB 复位竞态（修复第 2 次睡眠 `RDPCSTX0` 裸读打死 PHY A），`PEGP@0` 隐藏消除孤儿 `IONDRVFramebuffer` 90 s 通知超时；实测连续 S1/S2/S3+ 零 KIQ 超时、零 DMCUB stall、秒醒亮屏 |
+| **醒后 ~550 ms 黑闪根治（A3.15）** | `display.cpp` (`getCapabilitiesOfPort`) | 仅对内部 eDP（`flags & 0x20000`）清除未在 DCN 3.1.4 生效的 `0x1400`（`FEC \| DSC`，逃生口 `-rmbkeepfec`）；唤醒 `displaypolicyd` 命中 `Port non-scanned FB[ 0 ] link is good` → `Device addr 1.0 is same`，**彻底消除醒后下线重连黑闪**（内屏 `1440×900 HiDPI @ 120 Hz` 仅需 `14.10 Gbps < 17.28 Gbps`） |
 
 ---
 
@@ -67,11 +69,11 @@ gpumux-610m-macos/
 │   └── probe-stage.sh                 # QuartzCore 0xe38 内存核验 + WindowServer 采样诊断
 ├── patches/
 │   ├── raphael-610m-gfx/              # 基于 Yangcheng811/raphael-610m-gfx@v1.0.0 (4d5c2c3) 的纯源码补丁
-│   │   ├── rembrandtgfx-a33-fire-range.patch
+│   │   ├── rembrandtgfx-a315-fire-range.patch
 │   │   ├── vtrim.cpp
 │   │   └── vramprof.cpp
-│   └── sleephalt/                     # 基于 Game-5040/s0ix-sleep-macos 的运行期断独显补丁
-│       ├── SleepHalt-v2.12.0-dgpu-off.patch
+│   └── sleephalt/                     # 基于 Game-5040/s0ix-sleep-macos 的运行期断独显与核显睡眠补丁
+│       ├── SleepHalt-v2.12.1-dgpu-off.patch
 │       └── SSDT-LPS0.dsl
 ├── display/
 │   └── DisplayProductID-cd1-120hz     # 120 Hz Retina Override（含 target-default-ppmm=8.4）
@@ -93,12 +95,12 @@ bash uefi/build.sh
 
 > **重要**：`Setup+0x0dd` 与 `AMD_PBS_SETUP+0x002` 是 **HP OMEN 16-ap1xxx（8F06，BIOS F.03）** 的实测偏移。**其他机型 / BIOS 版本切勿直接套用**，请先用 `gpumux.sh snap hybrid` / `snap discrete` / `diff` 抓出本机精确字节偏移后再改源码重编！
 
-### 2. 应用 `RembrandtGfx` A3.3 补丁并编译
+### 2. 应用 `RembrandtGfx` A3.15 补丁并编译
 
 ```bash
 git clone https://github.com/Yangcheng811/raphael-610m-gfx.git
 cd raphael-610m-gfx
-git apply /path/to/gpumux-610m-macos/patches/raphael-610m-gfx/rembrandtgfx-a33-fire-range.patch
+git apply /path/to/gpumux-610m-macos/patches/raphael-610m-gfx/rembrandtgfx-a315-fire-range.patch
 cp /path/to/gpumux-610m-macos/patches/raphael-610m-gfx/{vtrim.cpp,vramprof.cpp} src/RembrandtGfx/
 # 按上游 README 准备 Lilu、MacKernelSDK 与 fw/*.bin 后执行：
 LILU=/path/to/Lilu/Lilu MKSDK=/path/to/MacKernelSDK ./scripts/build-mac.sh

@@ -25,9 +25,9 @@ Verified hardware: **HP OMEN 16-ap1xxx (Board `8F06`, BIOS `F.03`) · AMD Ryzen 
   - Diffing all 12 AMI Setup NVRAM variables between official F10 Hybrid and Discrete revealed **exactly 2 changed bytes** (`Setup+0x0dd`: `0x00↔0x01`, `AMD_PBS_SETUP+0x002`: `0x01↔0x02`).
   - While `AMD_PBS_SETUP` is variable-locked at `EndOfDxe` (`EFI_WRITE_PROTECTED 0x0008`), **`Setup+0x0dd` returns `EFI_SUCCESS`**. Writing `Setup+0x0dd`, verifying all 242 bytes, and calling `ResetSystem(EfiResetCold)` causes HP BIOS F.03 PEI/DXE to **automatically sync `AMD_PBS_SETUP+0x002` and flip the hardware MUX during POST**.
   - Deletes `\EFI\OC\gpumux.req` **first** to make boot loops mathematically impossible, and logs full status codes to `\EFI\OC\gpumux.log`.
-- **True 0 W Runtime dGPU Power-Off (`SleepHalt` v2.12.0 + `com.shang.igpu-dgpu-off`)**:
-  - Uses NullMoth's native `-nvoff` boot-arg across all 5 `/Library/Extensions` kexts (`NVRM`, `NVRMFB`, `NVRMAGDC`, `NVAccel`, `NMXAudio`) + disables `GPUTemp`.
-  - After desktop boot, `kern.s0halt_dgpu_off` (hard-gated on `-nvoff`) transitions `01:00.1` and `01:00.0` cleanly into **PCIe D3hot** (clearing BME/MSE, 20 ms settle) before invoking `\_SB.PEP.GPOF` (`PG00._OFF`), avoiding the PCIe Sync Flood triggered by early `PEGP._INI` power-off.
+- **True 0 W Runtime dGPU Power-Off (`SleepHalt` v2.12.1 + `com.shang.igpu-dgpu-off`)**:
+  - Uses NullMoth's native `-nvoff` boot-arg across all 5 `/Library/Extensions` kexts (`NVRM`, `NVRMFB`, `NVRMAGDC`, `NVAccel`, `NMXAudio`), disables `GPUTemp`, and injects the 4 Dortania hide properties on `PEGP@0` strictly in `igpu` mode (preventing orphan `IONDRVFramebuffer` from blocking `IOGraphicsFamily` sleep notifications and eliminating the 60 s `GPUWrangler` boot stall; automatically stripped when switching to `discrete`/`hybrid`).
+  - After desktop boot, `kern.s0halt_dgpu_off` (hard-gated on `-nvoff`; `v2.12.1` disables `gEnableIgpuD3` under `s0full=1` to prevent Sync Flood on active 610M and guards `GPOF` with `VID == 0x10DE`) transitions `01:00.1` and `01:00.0` cleanly into **PCIe D3hot** before invoking `\_SB.PEP.GPOF` (`PG00._OFF`).
   - Updated `SSDT-LPS0.dsl` guards `GPOF` with `GSTA() == Zero -> Return (Zero)` so `SleepHalt` never calls `GPON` upon S0ix wake.
 - **Boot & Display Polish**:
   - `SetApfsTrimTimeout = 0`: reduced NVMe boot-time APFS TRIM stall from **`14.50 s` → `0.000000 s`**.
@@ -40,6 +40,8 @@ Verified hardware: **HP OMEN 16-ap1xxx (Board `8F06`, BIOS `F.03`) · AMD Ryzen 
 3. **SMU 13.0.5 GFXCLK Floor `SetHardMinGfxClk (0x15)`** (`smu.cpp`, `rmbgfxclk=1800` + `debug.rmb_gfxclk_min_mhz`): `resp=1`, lifts clock to `1800–2200 MHz`; 4-layer `2880×1800` composition **`8.43 ms → 5.25 ms` (190.5 fps)**, 13-tap Liquid Glass blur **`17.56 ms → 8.16 ms` (122.5 fps)**.
 4. **512 MB VRAM Pool Governance: `vtrim` + `0x40`-Only GART Spill** (`vtrim.cpp`, `vramprof.cpp`, `rmbgttspill=1 rmbgttthresh=200`): spills only `0x40` (`canFallback=1` render targets/buffers) to 6 GB GART once live VRAM exceeds 200 MB (`fail=0` across 16+ GB). **Explicitly excludes `0xC0` (`IOSurface`)**, which we empirically proved causes Spotlight/Dock icon duplication when forced through `fallback()`.
 5. **Surgical PAT `PA6 = WB` Kernel Patch** (`gpumux.sh`): sets only `PA6 = WB` while keeping `PA2/3/7 = UC`, delivering `28.2 GB/s` VRAM and `26.8 GB/s` GART bandwidth without breaking NullMoth `NVRM` MMIO.
+6. **Reliable Consecutive S0ix Sleep/Wake on 610M (`A3.12` + `SleepHalt v2.12.1`)** (`firmware.cpp`, `display.cpp`): symmetric S0ix keep-alive for `AmdTtlServices` / `AMDHardware::powerOff/powerUpHW` (eliminates 5 s KIQ stamp timeouts and TMR teardown), synchronous DMCUB reset handling in `wrapWrite(DmcubCntl/DmcubInbox1Wptr)` (fixes the 10 ms race where `checkDmubStall()` read `RDPCSTX0` from CPU and killed PHY A on the 2nd sleep), and `PEGP@0` hide keys in `igpu` mode. Consecutive S1/S2/S3+ sleep/wake passes 100% with zero DMCUB stalls and zero KIQ timeouts.
+7. **Zero Post-Wake Black Flash (`A3.15`)** (`display.cpp`, opt-out `-rmbkeepfec`): hooks `AMDRadeonX6000_AmdAgdcServices::getCapabilitiesOfPort` and clears `0x1400` (`bit 10 FEC | bit 12 DSC`) **strictly on internal eDP ports (`flags & 0x20000`)**. Because DCN 3.1.4 under Navi23 DAL never starts FEC (`ERROR: FEC is NOT running`), `displaypolicyd` previously failed wake link validation (`FEC enabled but not running`) and offlined/re-onlined `FB[0]` (~550 ms black flash). With `0x1400` cleared, eDP trains uncompressed at `4×HBR2` (`14.10 Gbps < 17.28 Gbps` for `2560×1600 @ 120 Hz` 8 bpc) and hits `displaypolicyd`'s native `link is good` / `Device addr 1.0 is same` fast path with zero flash.
 
 ---
 
@@ -53,12 +55,12 @@ bash uefi/build.sh
 
 > **WARNING**: `Setup+0x0dd` and `AMD_PBS_SETUP+0x002` are verified specifically on **HP OMEN 16-ap1xxx (8F06, BIOS F.03)**. **Do NOT flash/run on other laptops or BIOS versions without first capturing your own NVRAM diff** via `gpumux.sh snap` & `gpumux.sh diff`!
 
-### `RembrandtGfx` A3.3 Patches
+### `RembrandtGfx` A3.15 Patches
 
 ```bash
 git clone https://github.com/Yangcheng811/raphael-610m-gfx.git
 cd raphael-610m-gfx
-git apply /path/to/gpumux-610m-macos/patches/raphael-610m-gfx/rembrandtgfx-a33-fire-range.patch
+git apply /path/to/gpumux-610m-macos/patches/raphael-610m-gfx/rembrandtgfx-a315-fire-range.patch
 cp /path/to/gpumux-610m-macos/patches/raphael-610m-gfx/{vtrim.cpp,vramprof.cpp} src/RembrandtGfx/
 LILU=/path/to/Lilu/Lilu MKSDK=/path/to/MacKernelSDK ./scripts/build-mac.sh
 ```

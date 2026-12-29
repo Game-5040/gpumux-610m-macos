@@ -1,5 +1,5 @@
 --- s0ix-sleep-macos/kext/SleepHalt.cpp	2026-12-25 16:54:04
-+++ sleep-research/phase1/SleepHalt.cpp	2026-12-27 09:32:52
++++ sleep-research/phase1/SleepHalt.cpp	2026-12-27 18:43:32
 @@ -114,6 +114,18 @@
  #define AMD_PMC_RESULT_OK          0x01u
  #define SOC_SUBSYSTEM_IP_MAX       12
@@ -43,12 +43,10 @@
  /* Phase 4: CPPC/CPB 全核保存/恢复与 C-state MSR / FCH PMx60..6F 采样 */
  static uint64_t          gSavedCppcReq[MAX_CPUS];
  static uint64_t          gSavedHwcr[MAX_CPUS];
-@@ -613,6 +641,16 @@
-     uint32_t v = io_inl(PORT_PCI_DATA);
-     ml_set_interrupts_enabled(ie);
+@@ -615,6 +643,16 @@
      return v;
-+}
-+
+ }
+ 
 +static void smn_write32(uint32_t smnAddr, uint32_t val)
 +{
 +    boolean_t ie = ml_set_interrupts_enabled(FALSE);
@@ -57,9 +55,11 @@
 +    io_outl(PORT_PCI_ADDR, 0x80000064u); /* 00:00.0 + 0x64 NB_SMN_DATA */
 +    io_outl(PORT_PCI_DATA, val);
 +    ml_set_interrupts_enabled(ie);
- }
- 
++}
++
  static inline uint32_t pmc_read32(uint32_t off)
+ {
+     return *(volatile uint32_t *)(gPmcBase + off);
 @@ -660,6 +698,58 @@
          return true;
      }
@@ -133,7 +133,7 @@
  
      snprintf(gStatusBuf, sizeof(gStatusBuf),
 -             "ver=2.10.0 reg=%u pmInit=%u mode=%u max_ms=%u slc3=%u fixcb=%u(m=%u:%llx->%llx s=%u) lowp=%u(en=%u ex=%u min=%u req=%08llx->%08llx hwcr=%08llx->%08llx) "
-+             "ver=2.11.0 reg=%u pmInit=%u mode=%u max_ms=%u slc3=%u fixcb=%u(m=%u:%llx->%llx s=%u) lowp=%u(en=%u ex=%u min=%u req=%08llx->%08llx hwcr=%08llx->%08llx) "
++             "ver=2.12.1 reg=%u pmInit=%u mode=%u max_ms=%u slc3=%u fixcb=%u(m=%u:%llx->%llx s=%u) lowp=%u(en=%u ex=%u min=%u req=%08llx->%08llx hwcr=%08llx->%08llx) "
               "socd3=%u hdef=%u wlan=%u psp=%u nobm=%u mtmr=%u "
               "led=%u(blnk=%02x->%02x live=%02x) fanoff=%u(off=%u on=%u cpu=%u->%u) lidwake=%u(armed=%u lid=%u->%u) "
               "pep=%u(dev=%u en=%u ex=%u) irq7=%u(armed=%u) "
@@ -250,28 +250,36 @@
                  /* 2. 睡眠前采样全部 12 个 PCI 节点 D-state/BME，按开关切 D3hot（全保存 BAR0..5 + CMD + 清 BME） */
                  snapshot_pci_watch(false);
                  if (gPciWatch[5].found) {
-@@ -1821,7 +1990,15 @@
-                         if (w == 0)      gIgpuD0Ok++;
-                         else if (w == 5) gAcpD0Ok++;
+@@ -1657,7 +1826,7 @@
+                 gPwenBefore   = gGpioBase ? gpio_read_pin(GPIO_PIN_GPU_PWEN) : 0u;
+                 gRestBefore   = gGpioBase ? gpio_read_pin(GPIO_PIN_GPU_REST) : 0u;
+                 gNvHdaSaved   = 0u;
+-                if (gEnableGpuPwr != 0u) {
++                if (gEnableGpuPwr != 0u && gGpuVidBefore == 0x10DEu) {
+                     if ((pci_cfg_read32(1, 0, 1, 0) & 0xFFFFu) == 0x10DEu) {
+                         gNvHdaCmd   = pci_cfg_read32(1, 0, 1, 0x04);
+                         gNvHdaCache = pci_cfg_read32(1, 0, 1, 0x0C);
+@@ -1823,6 +1992,14 @@
                          else             gSocD0Ok++;
-+                    }
-+                }
+                     }
+                 }
 +                /* 3b. Phase 5 (v2.11.0): 唤醒前恢复核显 DisallowGfxOff（在 OS_HINT 退出及 D3->D0 后、核显驱动恢复前） */
 +                if (gGfxOffActive != 0u) {
 +                    gGfxRspDis = gfx_smu_send_cmd(GFX_SMU_MSG_DISALLOW_GFXOFF, 0u, nullptr);
 +                    if (gGfxRspDis == AMD_PMC_RESULT_OK) {
 +                        gGfxOffExOk++;
-                     }
++                    }
 +                    gGfxOffActive = 0u;
-                 }
++                }
                  /* 4. EC Modern Standby Exit */
                  if (fPepDev && gEnablePep != 0u) {
+                     UInt32 res = 0;
 @@ -1852,8 +2029,12 @@
  {
      if (!IOService::start(provider)) return false;
  
 -    setProperty("SHVersion", "2.10.0");
-+    setProperty("SHVersion", "2.12.0");
++    setProperty("SHVersion", "2.12.1");
  
 +    UInt32 nvoffFlag = 0;
 +    if (PE_parse_boot_argn("-nvoff", &nvoffFlag, sizeof(nvoffFlag))) {
@@ -280,6 +288,15 @@
      UInt32 want = 0;
      if (!PE_parse_boot_argn("s0ar", &want, sizeof(want))) want = 0;
      UInt32 bootFull = 0;
+@@ -1864,7 +2045,7 @@
+         gEnablePep = 1u;
+         gEnableIrq7 = 1u;
+         gEnableGpuPwr = 1u;
+-        gEnableIgpuD3 = 1u;
++        gEnableIgpuD3 = 0u; /* v2.12.1: 核显激活态 (igpu/hybrid) 强切 06:00.0 D3hot 会触发 AMD SoC Sync Flood 重启；独显态 06:00.0 本就不在 PCI 总线，故默认关 */
+         gEnableAcpD3 = 0u;
+         gEnableSocD3 = 0u;
+         gEnableHdefD3 = 0u;
 @@ -1934,6 +2115,7 @@
      }
  
@@ -311,10 +328,11 @@
      setProperty("IOPlatformWakeAction",    0x8000, 32);
  
 -    IOLog("SleepHalt v2.10.0: reg=%u mode=%u slc3=%u max_ms=%u gpupwr=%u fanoff=%u lidwake=%u lowp=%u fixcb=%u nobm=%u start_cpu=%u cbase=0x%llx ccfg=0x%llx\n",
-+    IOLog("SleepHalt v2.12.0: reg=%u mode=%u slc3=%u max_ms=%u gpupwr=%u fanoff=%u lidwake=%u lowp=%u fixcb=%u nobm=%u nvoff=%u gfxp=%x/%x start_cpu=%u cbase=0x%llx ccfg=0x%llx\n",
++    IOLog("SleepHalt v2.12.1: reg=%u mode=%u slc3=%u max_ms=%u gpupwr=%u igpud3=%u fanoff=%u lidwake=%u lowp=%u fixcb=%u nobm=%u nvoff=%u gfxp=%x/%x start_cpu=%u cbase=0x%llx ccfg=0x%llx\n",
            (unsigned)gRegistered, (unsigned)gMode, (unsigned)gEnableSlaveC3, (unsigned)gMaxMs,
-           (unsigned)gEnableGpuPwr, (unsigned)gEnableFanOff, (unsigned)gEnableLidWake,
+-          (unsigned)gEnableGpuPwr, (unsigned)gEnableFanOff, (unsigned)gEnableLidWake,
 -          (unsigned)gEnableLowP, (unsigned)gEnableFixCbase, (unsigned)gEnableNoBmRld, (unsigned)gStartCpu,
++          (unsigned)gEnableGpuPwr, (unsigned)gEnableIgpuD3, (unsigned)gEnableFanOff, (unsigned)gEnableLidWake,
 +          (unsigned)gEnableLowP, (unsigned)gEnableFixCbase, (unsigned)gEnableNoBmRld,
 +          (unsigned)gNvOffBootArg, (unsigned)gGfxSmuPmcProbe, (unsigned)gGfxSmuSmnProbe, (unsigned)gStartCpu,
            (unsigned long long)gMsrCstateBase, (unsigned long long)gMsrCstateCfg);

@@ -15,6 +15,9 @@
 | **macOS 用户态 `nvram -b` 写 BIOS Setup 变量** | 系统内回读一致，重启即回弹 | OpenCore `Booter -> Quirks -> DisableVariableWrite = True` 拦截所有运行期 `SetVariable` 落盘 |
 | **早启动 `SSDT-DGPU-OFF.aml`（`PEGP._INI` 调 `PG00._OFF()`）** | 苹果进度条走一点即无 panic 硬件重启 | `PEGP._INI` 时 RTX 5070 仍处活跃 D0 态，强行 `DL23 + POFF` 触发 PCIe Surprise Link Down / Sync Flood |
 | **OpenCore `Kernel -> Block` 拦 NullMoth kext** | `NVRM`/`NMXAudio` 仍照常加载附着 | NullMoth 位于 `/Library/Extensions`（AuxKC），`Kernel -> Block` 仅作用于系统 `BootKernelCollection`；必须使用 NullMoth 原生 `-nvoff` / `nmxaudio=0` |
+| **核显 610M 注入 `CFG_LINK_FIXED_MAP=1`** | 冷启动永久黑屏（无画面）；日志实锤 `AGDP ModesetCallback #2` 返回 `1:1:0` → `notifyModeSet() Invalid return handle: 0` → `MemoryMapFramebuffer (0xe00002c2)` | 本机无 Apple 原厂 AMD GOP，注入后 `initializeFixedDisplayBinding()` 抢先静态绑定 `FB:0` 并导致 `detectDisplayOnLink`/`handleHotPlug` 跳过 AGDC `Event:Notify [8]`；内屏上线后本就已是 `isBuiltIn=YES`，严禁注入 |
+| **屏蔽 `ChangeWakeProbe [80]`（A3.13）试图消醒后黑闪** | 清除了 `ChangeWakeProbe [80]` 事件，但醒后 ~550 ms 黑闪照旧 | 真正触发 `displaypolicyd` 醒后下线 `FB[0]` 的是 `No_Media_Mode exit` → `checkLink` 报 `FEC enabled but not running`（见下文 2.4 节） |
+| **在核显激活态给 `06:00.0` 强写 `PMCSR=3 (D3hot)`** | `igpu` 模式刚进 `IOPlatformSleepAction` 即无 panic 硬件重启 | `AMDRadeonX6000` 正在驱动 `06:00.0` 时由外部强清 BME 并置 D3hot 触发 AMD SoC Sync Flood；`SleepHalt v2.12.1` 默认关闭 `gEnableIgpuD3` 后彻底消失 |
 
 ---
 
@@ -44,3 +47,13 @@
   - `AMD_PBS_SETUP`（`A339D746-F678-49B3-9FC7-54CE0F9DF226`, 256 B）`+0x002`：`0x01` (Hybrid) ↔ `0x02` (Discrete) — `EndOfDxe` 后 `EFI_WRITE_PROTECTED (0x0008)`，但冷复位 POST 时由 BIOS PEI/DXE 按 `Setup+0x0dd` 自动同步。
 - `igpu` 模式下运行期 `D3hot → PG00._OFF` 实测：`01:00.0 VID: 0x10de → 0xffff`、`NVRM=0`、`NMXAudio=0`、`EC gpu: 45°C → 0°C`、`cpu: 58°C → 53°C`。
 - `SetApfsTrimTimeout = 0`：本机 NVMe 开机 `spaceman_scan_free_blocks` 从 **`14.501 s` → `0.000000 s`**。
+
+### 2.4 核显 610M 连续 S0ix 睡眠毕业与醒后黑闪根治（A3.12 + A3.15）
+
+1. **连续 S0ix 睡眠/唤醒全通（A3.12 + `SleepHalt v2.12.1` + `PEGP@0` 隐藏）**：
+   - **孤儿 `IONDRVFramebuffer` 根因**：`igpu` 模式 `-nvoff` 禁用 NullMoth 后，若未给 `PEGP@0` 注入 `AAPL,iokit-ignore-ndrv` / `class-code=<ffffffff>` / `IOName="#display"` / `name="#display\0"`，兜底 `IONDRVFramebuffer` 挂上独显导致 `IOFramebuffer::systemWork()` 对全系统跳过 `kIOFBNotifyWillSleep`（90 s 超时 + 唤醒后 `WindowServer` 抢发帧撞死锁）并拖慢开机 60 s；仅在 `igpu` 模式隔离注入后，`IOGraphicsFamily` 睡前 ACK 降至 `299 ms`。
+   - **S0ix 对称保活**：`-rmbnos3psp -rmbnos3mode2` 叠加 `AmdTtlServices` 与 `AMDHardware::powerOff/powerUpHW` 对称保活，避免 S0ix（APU 未掉电）下销毁 PSP TMR / KIQ COS 引发 `DMUB SCRATCH0 = 0` 或 5 s KIQ 超时。
+   - **第 2 次睡眠黑屏根因（DMCUB 复位竞态）**：第 2 次入睡 `DAL::powerDown()` 复位 DMCUB 写 `WPTR=0` 时，10 ms 轮询线程尚未置 `CNTL2|=1`，致 `checkDmubStall()` 误触发并从 CPU 裸读 `RDPCSTX0` 72 次打死 PHY A；在 `wrapWrite(DmcubCntl/DmcubInbox1Wptr)` 同步调用 `dmubResetForLoad()` 并禁止非 `-rmbphypoll` 下的 `RDPCSTX0` CPU 读后，连续 S1/S2/S3+ 睡眠 100% 亮屏恢复。
+2. **醒后 ~550 ms 黑闪根治（A3.15）**：
+   - `/var/log/displaypolicy/displaypolicyd.6:0:0.log` 实锤：开机时 `AMDRadeonX6000_AmdAgdcServices::getCapabilitiesOfPort` 上报 `kAGDCPortCapability = 0x103141f`（含 `0x1400 = FEC | DSC`），但 DCN 3.1.4 在 Navi23 DAL 下从未跑起 FEC（开机即报 `ERROR: FEC is NOT running, based on running indicator`）；每次 S0ix 唤醒 `checkLink` 读出 `bitRate 20:20`、`laneCount 4:4`、`status 77/77` 全健康，却仅因 `FEC enabled but not running` 判 `link is bad` 并强行 `FB[0] - OFF` → `DP link down` → ~550 ms 重连。
+   - **修复**：挂钩 `getCapabilitiesOfPort`，仅对内部 eDP（`flags & 0x20000`）原子清除 `0x1400`（逃生口 `-rmbkeepfec`）。实机验收：`kAGDCPortCapability: 103001f`、`Sync LinkTrain: SST, 4 lanes @ HBR2 FEC disabled`、`maxBandwidth 17190 Mbps`（`2560×1600 @ 120 Hz 8 bpc` 仅需 `14.10 Gbps`），连续两次唤醒均直接命中 `Port non-scanned FB[ 0 ] link is good` → `Device addr 1.0 is same`，**零下线、零黑闪**。

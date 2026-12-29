@@ -1,0 +1,1037 @@
+diff --git a/scripts/build-mac.sh b/scripts/build-mac.sh
+index 455f534..6556f66 100755
+--- a/scripts/build-mac.sh
++++ b/scripts/build-mac.sh
+@@ -38,7 +38,7 @@ KFLAGS="-arch x86_64 -mmacosx-version-min=10.15 -mkernel -nostdinc -fno-builtin
+ CXXFLAGS="$KFLAGS -std=gnu++17 -fapple-kext -nostdinc++ -fno-rtti -fno-exceptions -fno-use-cxa-atexit -mllvm -disable-atexit-based-global-dtor-lowering -DPRODUCT_NAME=RembrandtGfx -DMODULE_VERSION=0.1.0 -Wno-deprecated-declarations -Wno-inconsistent-missing-override"
+ 
+ cd "$SRC"
+-for f in kern_start mmio smu golden dmub display firmware probe vmwatch sleep usb4 umdpatch disklog vramcrc nvcopy; do
++for f in kern_start mmio smu golden dmub display firmware probe vmwatch sleep usb4 umdpatch disklog vramcrc nvcopy vtrim vramprof; do
+   echo "CXX $f.cpp"
+   clang++ $CXXFLAGS -c "$f.cpp" -o "$OBJ/$f.o"
+ done
+diff --git a/src/RembrandtGfx/Makefile b/src/RembrandtGfx/Makefile
+index 2306032..6c367dc 100644
+--- a/src/RembrandtGfx/Makefile
++++ b/src/RembrandtGfx/Makefile
+@@ -11,7 +11,7 @@ KFLAGS := -target x86_64-apple-macos10.15 -mkernel -nostdinc -fno-builtin -fno-c
+ CXXFLAGS := $(KFLAGS) -std=c++17 -fapple-kext -nostdlib -fno-rtti -fno-exceptions \
+             -fno-use-cxa-atexit -mllvm -disable-atexit-based-global-dtor-lowering \
+             -DPRODUCT_NAME=$(NAME) -DMODULE_VERSION=$(VER) -Wno-deprecated-declarations
+-OBJS   := kern_start.o mmio.o smu.o golden.o dmub.o display.o firmware.o probe.o vmwatch.o sleep.o usb4.o umdpatch.o disklog.o vramcrc.o nvcopy.o fw.o plugin_start.o info.o
++OBJS   := kern_start.o mmio.o smu.o golden.o dmub.o display.o firmware.o probe.o vmwatch.o sleep.o usb4.o umdpatch.o disklog.o vramcrc.o nvcopy.o vtrim.o vramprof.o fw.o plugin_start.o info.o
+ KEXT   := $(NAME).kext/Contents
+ 
+ all: $(KEXT)/MacOS/$(NAME)
+diff --git a/src/RembrandtGfx/disklog.cpp b/src/RembrandtGfx/disklog.cpp
+index 3eb40a3..1dc6537 100644
+--- a/src/RembrandtGfx/disklog.cpp
++++ b/src/RembrandtGfx/disklog.cpp
+@@ -390,6 +390,32 @@ void diskLogSync(unsigned ms) {
+ void keepPanic() { stallPanic(*gMsgbufp, 0); }
+ 
+ 
++bool rmbFileRead(const char *path, char *buf, size_t n, int64_t *mtime) {
++	if (buf && n)
++		buf[0] = 0;
++	vfs_context_t ctx = vfs_context_create(nullptr);
++	vnode_t vp = nullptr;
++	if (vnode_open(path, FREAD, 0, 0, &vp, ctx)) {
++		vfs_context_rele(ctx);
++		return false;
++	}
++	if (mtime) {
++		struct vnode_attr va;
++		VATTR_INIT(&va);
++		VATTR_WANTED(&va, va_modify_time);
++		*mtime = vnode_getattr(vp, &va, ctx) ? 0 : va.va_modify_time.tv_sec;
++	}
++	if (buf && n > 1) {
++		int resid = 0;
++		if (!vn_rdwr(UIO_READ, vp, buf, static_cast<int>(n - 1), 0, UIO_SYSSPACE, IO_NOAUTH, vfs_context_ucred(ctx),
++				&resid, vfs_context_proc(ctx)))
++			buf[n - 1 - resid] = 0;
++	}
++	vnode_close(vp, FREAD, ctx);
++	vfs_context_rele(ctx);
++	return true;
++}
++
+ void diskLogStart(KernelPatcher &patcher) {
+ 	if (checkKernelArgument("-rmbnodisklog"))
+ 		return;
+diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
+index 7a31fb5..44e28e0 100644
+--- a/src/RembrandtGfx/display.cpp
++++ b/src/RembrandtGfx/display.cpp
+@@ -397,6 +397,7 @@ constexpr uint32_t DmcubInbox1Wptr = Seg2 + 0x1d6, DmcubInbox1Rptr = Seg2 + 0x1d
+ 				   DmcubCw4OffHi = Seg2 + 0x1be;
+ bool inboxHeld();
+ extern uint32_t gDalWptr;
++extern uint32_t gAhead;
+ 
+ mach_vm_address_t orgRead, orgWrite;
+ constexpr uint32_t DalSlots = 16;
+@@ -505,6 +506,7 @@ bool gEdpOffDone;
+ // power-up, let DAL's POWER_OFF through (-rmbedpoffkeep: keep NULLing them); the following POWER_ON
+ // then goes through too, since the panel really is off.
+ bool gPanelOffOk, gKeepEdpOffAlways;
++volatile uint32_t gS0ixDmubTraceLeft;
+ 
+ // But kIOMessageSystemWillPowerOff only arrives after "CPU halted", long after DAL's last POWER_OFF
+ // (sent at display sleep / WindowServer exit) was NULLed, so nothing turned the panel off and the
+@@ -1192,6 +1194,12 @@ uint32_t dropPowerGating(uint32_t old, uint32_t newWptr) {
+ 	for (uint32_t s = old; s != newWptr; s = (s + 64) % 0x2000) {
+ 		uint32_t hdr = vramRead64(ring + s) & 0xFFFFFFFF;
+ 		uint64_t q = vramRead64(ring + s);
++		if (gS0ixDmubTraceLeft && (hdr & 0xFF) == 0x80) {
++			gS0ixDmubTraceLeft--;
++			LOG("s0ix-dmub: [%x] sub %02x p0 %08llx p1 %08llx (edpP %u offOk %u cold %u dalW %x ahead %u)", s,
++				(hdr >> 8) & 0xFF, q >> 32, vramRead64(ring + s + 8) & 0xFFFFFFFF, gEdpPowered ? 1u : 0u,
++				gPanelOffOk ? 1u : 0u, gDcnCold ? 1u : 0u, gDalWptr, gAhead);
++		}
+ 		if (prevN < 8)
+ 			prevCmds[prevN] = q;
+ 		prevN++;
+@@ -1218,6 +1226,8 @@ uint32_t dropPowerGating(uint32_t old, uint32_t newWptr) {
+ 				gEdpPowered = true;
+ 			gEdpOffDone = false;
+ 			gPanelOffOk = false;
++			LOG("dmub-cmd: passed eDP POWER_ON (sub %x) at [%x] payload %08llx (gEdpPowered %u)", (hdr >> 8) & 0xFF, s, q >> 32,
++				gEdpPowered ? 1u : 0u);
+ 		}
+ 		if (!gKeepFams && (hdr & 0xFF) == 0x4c) {
+ 			vramWrite32(ring + s, hdr & ~0xFFFFu);
+@@ -1352,9 +1362,15 @@ uint64_t inboxRing() {
+ 	return ((uint64_t)mmioRead(DmcubCw4OffHi) << 32 | mmioRead(DmcubCw4OffLo)) - fbBase;
+ }
+ 
++bool gStallDumped;
++uint32_t gStallLastRp = ~0u;
++
+ void inboxResetState() {
+ 	gAhead = 0;
+ 	gPanelCntlInit = false;
++	gDalWptr = ~0u;
++	gStallDumped = false;
++	gStallLastRp = ~0u;
+ }
+ 
+ bool dmubInject(const uint32_t *cmd, uint32_t *reply) {
+@@ -1540,20 +1556,27 @@ void logTxDiag(uint32_t newWptr) {
+ // hardware WPTR means the firmware is stuck on an earlier one. Once per boot: dump the last DAL
+ // register accesses and the PHY A/B, DCCG, DIG1 and DMCUB state, to see what it is waiting for.
+ void checkDmubStall() {
+-	static bool dumped;
+-	static uint32_t lastRp = ~0u;
+ 	static uint64_t sinceUs;
++	uint32_t cntl = mmioRead(DmcubCntl), cntl2 = mmioRead(DmcubCntl2);
++	if (!(cntl & (1u << 16)) || (cntl & (1u << 17)) || (cntl2 & 1)) {
++		gStallLastRp = ~0u;
++		return;
++	}
+ 	uint32_t rp = mmioRead(DmcubInbox1Rptr), wp = mmioRead(DmcubInbox1Wptr);
+-	if (dumped || rp == wp)
++	if (rp == wp) {
++		gStallLastRp = ~0u;
+ 		return;
+-	if (rp != lastRp) {  // only a RPTR that hasn't moved for 200 ms counts (NO_WAIT cmds can trail)
+-		lastRp = rp;
++	}
++	if (gStallDumped)
++		return;
++	if (rp != gStallLastRp) {  // only a RPTR that hasn't moved for 200 ms counts (NO_WAIT cmds can trail)
++		gStallLastRp = rp;
+ 		sinceUs = nowUs();
+ 		return;
+ 	}
+ 	if (nowUs() - sinceUs < 200000)
+ 		return;
+-	dumped = true;
++	gStallDumped = true;
+ 	uint64_t fbBase = (uint64_t)(mmioRead(0x1260 + 0x16fc) & 0xFFFFFF) << 24;
+ 	uint64_t ring = ((uint64_t)mmioRead(DmcubCw4OffHi) << 32 | mmioRead(DmcubCw4OffLo)) - fbBase;
+ 	uint64_t a = vramRead64(ring + rp), b = vramRead64(ring + rp + 8);
+@@ -1602,11 +1625,13 @@ void checkDmubStall() {
+ 		LOG("stall:   (header entry_count %u)", count);
+ 	}
+ 	dumpFwPhyState("stall");
+-	static const uint32_t phyBlocks[] = {Seg2 + 0x2928, Seg2 + 0x2a00};  // RDPCSTX0 / RDPCSTX1
+-	for (uint32_t base : phyBlocks)
+-		for (uint32_t r = base; r < base + 0x48; r++)
+-			if (!isPhyHole(r))
+-				LOG("stall:   phy %x = %x", r, mmioRead(r));
++	if (phyPollOn()) {
++		static const uint32_t phyBlocks[] = {Seg2 + 0x2928, Seg2 + 0x2a00};  // RDPCSTX0 / RDPCSTX1
++		for (uint32_t base : phyBlocks)
++			for (uint32_t r = base; r < base + 0x48; r++)
++				if (!isPhyHole(r))
++					LOG("stall:   phy %x = %x", r, mmioRead(r));
++	}
+ }
+ 
+ uint64_t wrapWrite(uint64_t helper, uint64_t reg, uint64_t val, uint64_t d, uint64_t e, uint64_t f) {
+@@ -1617,36 +1642,56 @@ uint64_t wrapWrite(uint64_t helper, uint64_t reg, uint64_t val, uint64_t d, uint
+ 		forceDomainsOn();
+ 		return 0;
+ 	}
++	// DAL resets DMCUB DCN 3.0-style (CNTL ENABLE=0 / SOFT_RESET=1): synchronously stop FW & assert
++	// CNTL2.SOFT_RESET + DMUIF_SOFT_RESET now instead of racing the 10 ms poll thread.
++	if (r == DmcubCntl && (!(val & (1u << 16)) || (val & (1u << 17)))) {
++		if (!(mmioRead(DmcubCntl2) & 1)) {
++			if (gInboxLock)
++				IOLockLock(gInboxLock);
++			dmubResetForLoad();
++			if (gInboxLock)
++				IOLockUnlock(gInboxLock);
++		}
++	}
+ 	bool inboxLocked = false;
+ 	if (r == DmcubInbox1Wptr) {
+ 		if (gInboxLock) {
+ 			IOLockLock(gInboxLock);
+ 			inboxLocked = true;
+ 		}
+-		checkDmubStall();
+ 		uint32_t v = val & 0xFFFFFFFF;
+-		uint32_t real = dropPowerGating(gAhead ? gDalWptr : mmioRead(DmcubInbox1Wptr), v);
+-		if (gAhead) {
+-			uint32_t hwW = realignInbox(v);
++		uint32_t cntl = mmioRead(DmcubCntl), cntl2 = mmioRead(DmcubCntl2);
++		if (!(cntl & (1u << 16)) || (cntl & (1u << 17)) || (cntl2 & 1)) {
++			// DMCUB is in reset (e.g. DAL zeroing WPTR = 0): do NOT run checkDmubStall() or wrap
++			// dropPowerGating() over stale ring slots.
+ 			gDalWptr = v;
+-			if (hwW != ~0u)
+-				mmioWrite(DmcubInbox1Wptr, hwW);
+-			IOLockUnlock(gInboxLock);
+-			return 0;
+-		}
+-		gDalWptr = v;
+-		if (!gNoHold && real == 0) {
+-			static uint32_t logged;
+-			if (logged++ < 20)
+-				LOG("dmub-cmd: held NULL-only batch, DAL wptr %x, hw wptr %x", gDalWptr, mmioRead(DmcubInbox1Wptr));
+-			if (inboxLocked)
++			gAhead = 0;
++			gStallLastRp = ~0u;
++		} else {
++			checkDmubStall();
++			uint32_t real = dropPowerGating(gAhead ? gDalWptr : mmioRead(DmcubInbox1Wptr), v);
++			if (gAhead) {
++				uint32_t hwW = realignInbox(v);
++				gDalWptr = v;
++				if (hwW != ~0u)
++					mmioWrite(DmcubInbox1Wptr, hwW);
+ 				IOLockUnlock(gInboxLock);
+-			return 0;
++				return 0;
++			}
++			gDalWptr = v;
++			if (!gNoHold && real == 0) {
++				static uint32_t logged;
++				if (logged++ < 20)
++					LOG("dmub-cmd: held NULL-only batch, DAL wptr %x, hw wptr %x", gDalWptr, mmioRead(DmcubInbox1Wptr));
++				if (inboxLocked)
++					IOLockUnlock(gInboxLock);
++				return 0;
++			}
++			retimerTxEnable(v);
++			logTxDiag(v);
++			if (rmbVerbose())
++				logInboxWrite(v);
+ 		}
+-		retimerTxEnable(v);
+-		logTxDiag(v);
+-		if (rmbVerbose())
+-			logInboxWrite(v);
+ 	}
+ 	uint32_t hw = remap(r, true);
+ 	auxDalTouch(hw);
+@@ -1850,6 +1895,20 @@ void edpAllowPowerOff(const char *why) {
+ 	LOG("dmub-cmd: eDP POWER_OFF %s (%s)", why ? "allowed" : "blocked again", why ? why : "powered on");
+ }
+ 
++void edpWakeTrace(const char *tag, bool armBudget) {
++	if (armBudget && checkKernelArgument("-rmbs0ixtrace"))
++		gS0ixDmubTraceLeft = 80;
++	if (!mmioAvailable()) {
++		LOG("s0ix-state[%s]: mmio unavailable (edpP %u offDone %u offOk %u cold %u dalW %x ahead %u)", tag,
++			gEdpPowered ? 1u : 0u, gEdpOffDone ? 1u : 0u, gPanelOffOk ? 1u : 0u, gDcnCold ? 1u : 0u, gDalWptr, gAhead);
++		return;
++	}
++	LOG("s0ix-state[%s]: CNTL %x CNTL2 %x SCR0 %x rptr %x wptr %x dalW %x ahead %u | edpP %u offDone %u offOk %u cold %u | otg %u pwmPer %x",
++		tag, mmioRead(DmcubCntl), mmioRead(DmcubCntl2), mmioRead(DmcubScratch0), mmioRead(DmcubInbox1Rptr),
++		mmioRead(DmcubInbox1Wptr), gDalWptr, gAhead, gEdpPowered ? 1u : 0u, gEdpOffDone ? 1u : 0u, gPanelOffOk ? 1u : 0u,
++		gDcnCold ? 1u : 0u, anyOtgOn() ? 1u : 0u, mmioRead(BlPwmPeriod));
++}
++
+ void edpPowerOffNow(const char *why) {
+ 	if (gKeepEdpOffAlways || gKeepEdpOff)
+ 		return;
+@@ -2889,6 +2948,31 @@ uint64_t wrapAgdcLinkCommit(uint64_t self, uint64_t link, uint64_t cfg, uint64_t
+ 	return r;
+ }
+ 
++// A3.15: Internal eDP (kAGDCPortCapability bit 17 = 0x20000, set only for connectorType 0x14 eDP).
++// DCN 3.1.4 under Navi23 DAL never actually runs FEC ("ERROR: FEC is NOT running, based on running
++// indicator"), so on every S0ix wake displaypolicyd's checkLink sees "FEC enabled but not running"
++// (despite bitRate 20:20, laneCount 4:4, status 77/77 all healthy), declares "link is bad", and
++// offlines/re-onlines FB:0 causing a ~550 ms black flash. Clearing 0x1400 (bit 10 FEC | bit 12 DSC,
++// the exact atomic bitmask OR'd in AMDRadeonX6000_AmdAgdcServices::getCapabilitiesOfPort) lets
++// displaypolicyd train eDP uncompressed without FEC and take its native "link is good / same
++// display" fast return on wake. Escape hatch: -rmbkeepfec.
++mach_vm_address_t orgGetPortCap;
++uint32_t wrapGetPortCap(uint64_t self, uint32_t port, uint8_t *cap) {
++	using Fn = uint32_t (*)(uint64_t, uint32_t, uint8_t *);
++	uint32_t r = reinterpret_cast<Fn>(orgGetPortCap)(self, port, cap);
++	if (r == 0 && cap) {
++		auto *flags = reinterpret_cast<uint32_t *>(cap + 8);
++		uint32_t old = *flags;
++		if ((old & 0x20000u) && (old & 0x1400u)) {
++			*flags = old & ~0x1400u;
++			static uint32_t logged = 0;
++			if (logged++ < 4)
++				LOG("agdc: port %u eDP cap 0x%x -> 0x%x (cleared FEC/DSC)", port, old, *flags);
++		}
++	}
++	return r;
++}
++
+ // presdiag: AmdFbPresenter frame pipeline counters (internal panel at 0.5 fps while a
+ // monitor runs on the 5070 Ti = FB:0 handleStuckQueue every ~2 s). Normal path:
+ // enqueueTransactions (+0xd8 outstanding) -> transactionVUpdateHandler applies (+0xe0)
+@@ -3463,6 +3547,16 @@ void displayRoute(KernelPatcher &patcher, size_t index, mach_vm_address_t addres
+ 			LOG("fbpath: connectionChange hook FAILED (err %d)", patcher.getError());
+ 		patcher.clearError();
+ 	}
++	if (!checkKernelArgument("-rmbkeepfec")) {
++		KernelPatcher::RouteRequest capReq {
++			"__ZNK30AMDRadeonX6000_AmdAgdcServices21getCapabilitiesOfPortEjP20AGDCPortCapability_t",
++			wrapGetPortCap, orgGetPortCap};
++		if (!patcher.routeMultiple(index, &capReq, 1, address, size))
++			LOG("agdc: getCapabilitiesOfPort hook FAILED (err %d)", patcher.getError());
++		else
++			LOG("agdc: getCapabilitiesOfPort eDP FEC/DSC clear installed");
++		patcher.clearError();
++	}
+ 	if (!checkKernelArgument("-rmbnopresdiag")) {
+ 		gPresMeta = reinterpret_cast<const OSMetaClass *>(
+ 			patcher.solveSymbol(index, "__ZN29AMDRadeonX6000_AmdFbPresenter10gMetaClassE", address, size));
+diff --git a/src/RembrandtGfx/dmub.cpp b/src/RembrandtGfx/dmub.cpp
+index 442a158..9c7bbbb 100644
+--- a/src/RembrandtGfx/dmub.cpp
++++ b/src/RembrandtGfx/dmub.cpp
+@@ -239,8 +239,10 @@ void poll(void *, wait_result_t) {
+ 				return;
+ 			}
+ 		} else if (!want && !(cntl2 & 1) && released) {
+-			// DAL reset the DMCUB (DCN 3.0 style): mirror it into CNTL2.
++			// DAL reset the DMCUB (DCN 3.0 style): mirror it into CNTL2 + DMUIF_SOFT_RESET.
+ 			mmioWrite(DmcubCntl2, cntl2 | 1u);
++			mmioWrite(MmhubbubSoftReset, mmioRead(MmhubbubSoftReset) | 0x100u);
++			inboxReset();
+ 			LOG("dmub: +%u ms CNTL %x: DAL reset DMCUB, set CNTL2 soft reset", i, cntl);
+ 		}
+ 	}
+diff --git a/src/RembrandtGfx/firmware.cpp b/src/RembrandtGfx/firmware.cpp
+index 96c30d0..571b80a 100644
+--- a/src/RembrandtGfx/firmware.cpp
++++ b/src/RembrandtGfx/firmware.cpp
+@@ -10,6 +10,9 @@
+ #include <IOKit/IOMessage.h>
+ #include <IOKit/pwr_mgt/RootDomain.h>
+ 
++volatile bool gInSleepDown;
++volatile bool gHwS0ixKeptAlive;
++
+ namespace {
+ 
+ struct Substitution {
+@@ -47,9 +50,13 @@ void pspTeardownSeq(uint64_t p, const char *tag) {
+ 		LOG("%s: psp_ring_stop(%llu) = %llx, C2PMSG_64 %08x", tag, ring, r & 0xFFFFFFFF, mmioRead(0x16080));
+ 	}
+ }
++static volatile bool gTtlSleepSkipped;
++
+ IOReturn powerHandler(void *, void *, UInt32 type, IOService *, void *arg, vm_size_t) {
+ 	if (type == kIOMessageSystemWillPowerOff || type == kIOMessageSystemWillRestart) {
+ 		LOG("shutdown: %s received", type == kIOMessageSystemWillPowerOff ? "WillPowerOff" : "WillRestart");
++		gTtlSleepSkipped = false;
++		gHwS0ixKeptAlive = false;
+ 		edpAllowPowerOff("shutdown");
+ 		edpPowerOffNow("shutdown");
+ 	}
+@@ -58,27 +65,50 @@ IOReturn powerHandler(void *, void *, UInt32 type, IOService *, void *arg, vm_si
+ 			LOG("sleep: from dark wake (capability change drops CPU)");
+ 		vramCrcStep("sleep");
+ 		diskLogSleep(true);
++		gInSleepDown = true;
+ 		gKiqSleepSkip = true;
+ 		edpAllowPowerOff("sleep");
++		edpWakeTrace("sleep-enter", true);
+ 		gWakeWatchArmed = true;
+ 		gWakePost = true;
+ 		gEdpLinkPause = true;
+ 	}
++	else if (type == kIOMessageSystemWillPowerOn) {
++		gInSleepDown = false;
++		gKiqSleepSkip = false;
++		edpAllowPowerOff(nullptr);  // block wake-training eDP POWER_OFF BEFORE FB0::doWake() runs
++		edpWakeTrace("will-power-on", true);
++		LOG("wake: WillPowerOn -> KIQ skip cleared, eDP POWER_OFF blocked");
++	}
+ 	else if (type == kIOMessageSystemHasPoweredOn) {
+ 		diskLogSleep(false);
++		gInSleepDown = false;
+ 		gKiqSleepSkip = false;
++		gTtlSleepSkipped = false;
++		gHwS0ixKeptAlive = false;
+ 		edpAllowPowerOff(nullptr);  // aborted or finished sleep: wake training OFFs must stay NULLed
++		edpWakeTrace("has-powered-on", false);
+ 		panelWakeWatch();
+ 		gEdpLinkPause = false;
+ 		gEdpLinkKick = true;
+ 		vramCrcStep("full wake");
+ 	}
+-	else if (cpuCapChange(type, arg, true)) {
+-		// Resumed into dark wake: the sleep-entry panic clock must stop here (10-27 false panic
+-		// 38 s after a WillSleep with two dark wakes and no HasPoweredOn in between).
+-		LOG("wake: dark wake (capability change brings CPU back)");
+-		vramCrcStep("dark wake");
+-		diskLogSleep(false);
++	else if (type == kIOMessageSystemCapabilityChange && arg) {
++		auto *c = reinterpret_cast<const IOPMSystemCapabilityChangeParameters *>(arg);
++		bool toCpu = (c->toCapabilities & kIOPMSystemCapabilityCPU) && !(c->fromCapabilities & kIOPMSystemCapabilityCPU);
++		if (toCpu) {
++			// Clear on BOTH WillChange (flags=1, e.g. Dark Wake without WillPowerOn) and DidChange (flags=2)!
++			gInSleepDown = false;
++			gKiqSleepSkip = false;
++			edpAllowPowerOff(nullptr);  // block wake-training eDP POWER_OFF BEFORE FB0::doWake() runs
++			if (c->changeFlags & kIOPMSystemCapabilityDidChange) {
++				LOG("wake: dark wake (capability change brings CPU back)");
++				vramCrcStep("dark wake");
++				diskLogSleep(false);
++			} else {
++				LOG("wake: capability WillChange to CPU -> KIQ skip cleared");
++			}
++		}
+ 	}
+ 	// Power off: skip the PSP teardown + SMU MODE2. They only existed so the next VM start in the same
+ 	// host boot could re-init the PSP (dropped); on bare metal PSP/SMU are platform-wide and a MODE2
+@@ -158,9 +188,46 @@ uint64_t wrapPspPowerDown(uint64_t psp, uint64_t flags, uint64_t c, uint64_t d,
+ 		gartSave();
+ 	}
+ 	vramCrcStep("psp-sleep");
++	if (checkKernelArgument("-rmballowgfxoff"))
++		smuAllowGfxOff("psp-sleep");
+ 	return r;
+ }
+ 
++// S0ix (Deep Idle) symmetry fix:
++// On bare-metal S0ix, the APU never loses power, so PSP TMR / BGM stay alive across sleep.
++// When -rmbnos3psp is active during sleep (gInSleepDown), skip AmdTtlServices::powerDown() AND
++// symmetrically skip AmdTtlServices::powerUp() on wake (called by AMDGraphicsAccelerator::powerUpHW()
++// once IOGraphicsFamily properly delivers event=<3> / systemWillSleep()). Otherwise TTL::powerUp()
++// hits BGM already in POWERED_UP state -> "BGM init/power-up failed (0xe00002bc)" and aborts
++// Accel::powerUpHW() before Navi23HwPowerUp() / startHWEngines() / startKIQ().
++// Boot, runtime GPU restarts (after HasPoweredOn), and shutdown/restart are untouched.
++mach_vm_address_t orgTtlPowerDown, orgTtlPowerUp;
++uint64_t wrapTtlPowerDown(uint64_t self, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
++	if (gInSleepDown && checkKernelArgument("-rmbnos3psp")) {
++		LOG("ttl-sleep: skipped AmdTtlServices::powerDown (-rmbnos3psp, S0ix symmetric)");
++		// Do NOT call edpPanelPowerLost() on S0ix: DCN never loses power (gDcnCold must stay false
++		// so ENABLE_DISP_POWER_GATING isn't sent to a warm DCN), and gEdpPowered must stay truthful
++		// (display.cpp already clears gEdpPowered if an actual eDP POWER_OFF passed to DMUB; forcing
++		// it false when VDD stayed on causes a redundant wake POWER_ON that kills RDPCSTX0).
++		gartSave();
++		gTtlSleepSkipped = true;
++		// Clear KIQ skip as GPU sleep finishes so NO wake path (Full or Dark Wake) can ever see it stuck true.
++		gKiqSleepSkip = false;
++		return 0;
++	}
++	return reinterpret_cast<Fn6>(orgTtlPowerDown)(self, b, c, d, e, f);
++}
++
++uint64_t wrapTtlPowerUp(uint64_t self, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
++	if (gTtlSleepSkipped && checkKernelArgument("-rmbnos3psp")) {
++		static uint32_t wakeSkips;
++		wakeSkips++;
++		LOG("ttl-wake: skipped AmdTtlServices::powerUp (#%u, S0ix symmetric with skipped powerDown)", wakeSkips);
++		return 0;  // kIOReturnSuccess
++	}
++	return reinterpret_cast<Fn6>(orgTtlPowerUp)(self, b, c, d, e, f);
++}
++
+ // psp_np_fw_load walks HWLibs' firmware list and asks this which types to load (HWLibs' own type
+ // numbering; the PSP failure event tag is this type). Skip Navi 23-only images Rembrandt lacks.
+ bool skipFwType(uint32_t type) {
+@@ -262,6 +329,15 @@ void firmwareRoute(KernelPatcher &patcher, size_t index, mach_vm_address_t addre
+ 	if (!patcher.routeMultiple(index, reqs, address, size))
+ 		LOG("fw: failed to route PSP firmware hooks (err %d)", patcher.getError());
+ 	patcher.clearError();
++	KernelPatcher::RouteRequest ttlReqs[] {
++		{"__ZN14AmdTtlServices9powerDownEv", wrapTtlPowerDown, orgTtlPowerDown},
++		{"__ZN14AmdTtlServices7powerUpEv", wrapTtlPowerUp, orgTtlPowerUp},
++	};
++	for (auto &r : ttlReqs) {
++		if (!patcher.routeMultiple(index, &r, 1, address, size))
++			LOG("fw: failed to route %s (err %d)", r.symbol, patcher.getError());
++		patcher.clearError();
++	}
+ 
+ 	for (auto &s : subs) {
+ 		auto desc = patcher.solveSymbol<uint8_t *>(index, s.symbol, address, size);
+diff --git a/src/RembrandtGfx/kern_start.cpp b/src/RembrandtGfx/kern_start.cpp
+index a869c1b..f521498 100644
+--- a/src/RembrandtGfx/kern_start.cpp
++++ b/src/RembrandtGfx/kern_start.cpp
+@@ -114,6 +114,8 @@ static uint64_t wrap_vbs_hw_init(uint64_t vbs, uint64_t b, uint64_t c, uint64_t
+ static uint64_t wrap_psp_power_up_event(uint64_t psp, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
+ 	if (gWakePost) {
+ 		gWakePost = false;
++		if (checkKernelArgument("-rmballowgfxoff"))
++			smuDisallowGfxOff("wake-psp");
+ 		vramCrcStep("wake start");
+ 		uint32_t before = mmioRead(0x63db);
+ 		if (checkKernelArgument("-rmbnowakepost") || !gVbs || !org_vbs_post) {
+@@ -138,6 +140,7 @@ static uint64_t wrap_psp_power_up_event(uint64_t psp, uint64_t b, uint64_t c, ui
+ // Once the framebuffer initializes, WindowServer opens it right away, but the GPU wrangler only
+ // sets LoadAccelerator (which the accelerator personality matches on) later. powerUp() then
+ // sends a PPLIB message to the not-yet-present accelerator and panics. Wait for it instead.
++volatile bool gInWakeMsgAccel27;
+ static mach_vm_address_t orgMessageAccelerator, orgDoesAcceleratorExist;
+ static uint64_t wrapMessageAccelerator(void *ctrl, uint64_t type, uint64_t a, uint64_t b, uint64_t c, uint64_t d) {
+ 	static bool gHwPoweredUp = false;
+@@ -149,17 +152,27 @@ static uint64_t wrapMessageAccelerator(void *ctrl, uint64_t type, uint64_t a, ui
+ 			IOSleep(100);
+ 		LOG("messageAccelerator(%llu): accelerator %s", type, exists(ctrl) ? "attached" : "still missing after 20 s");
+ 	}
+-	LOG(">> messageAccelerator(%llu)", type);
+-	diskLogSync(100);
++	bool quiet = (type == 4);
++	if (!quiet) {
++		LOG(">> messageAccelerator(%llu)", type);
++		diskLogSync(100);
++	}
+ 	if (type == 0x1b && !gHwPoweredUp) {
+ 		LOG("messageAccelerator(27): deferring until after powerUpHW (type 6)");
+ 		diskLogSync(100);
+ 		gDeferred1b = true;
+ 		return 0;
+ 	}
++	bool wake27 = (type == 0x1b && gHwPoweredUp);
++	if (wake27)
++		gInWakeMsgAccel27 = true;
+ 	auto r = reinterpret_cast<Fn6>(orgMessageAccelerator)(reinterpret_cast<uint64_t>(ctrl), type, a, b, c, d);
+-	LOG("<< messageAccelerator(%llu) = %llx", type, r);
+-	diskLogSync(100);
++	if (wake27)
++		gInWakeMsgAccel27 = false;
++	if (!quiet) {
++		LOG("<< messageAccelerator(%llu) = %llx", type, r);
++		diskLogSync(100);
++	}
+ 	if (type == 6 && r == 0) {
+ 		gHwPoweredUp = true;
+ 		if (gDeferred1b) {
+@@ -189,7 +202,20 @@ TRACE_HOOK(CtrlStart)
+ TRACE_HOOK(CtrlInitInternals)
+ SYNC_TRACE_HOOK(CtrlPowerUp)
+ SYNC_TRACE_HOOK(FbEnableController)
+-SYNC_TRACE_HOOK(isPoweredUp)
++static mach_vm_address_t org_isPoweredUp;
++static uint64_t wrap_isPoweredUp(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
++	// First GPU call on any wake path (Full or Dark Wake): guarantee KIQ is never blocked on wake.
++	if (gKiqSleepSkip) {
++		gKiqSleepSkip = false;
++		LOG("wake: isPoweredUp -> KIQ skip cleared");
++	}
++	LOG(">> isPoweredUp(%llx, %llx)", a, b);
++	diskLogSync(100);
++	auto r = reinterpret_cast<Fn6>(org_isPoweredUp)(a, b, c, d, e, f);
++	LOG("<< isPoweredUp = %llx", r);
++	diskLogSync(100);
++	return r;
++}
+ SYNC_TRACE_HOOK(restoreBist)
+ SYNC_TRACE_HOOK(saveBist)
+ SYNC_TRACE_HOOK(setupBootWatermarks)
+@@ -979,6 +1005,8 @@ static kmod_info_t **gKmods;
+ static bool hooked[arrsize(kexts)];
+ static mach_vm_address_t orgOSKextStart;
+ 
++kmod_info_t *rmbKmodList() { return gKmods ? *gKmods : nullptr; }
++
+ static void routePciDevid(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size);
+ 
+ // Bare metal: every async USB transfer (control/bulk/interrupt) completes only at the next MFINDEX
+@@ -1104,7 +1132,7 @@ static bool gDevidLogged, gRevisionLogged;
+ // reports revision 02, absent from Navi 23's table; its c7 row has the same capability payload
+ // as the other Navi 23 rows. Keep the existing identity consistent across config-read widths.
+ static bool isTargetGpu(uint16_t devid) {
+-	return devid == 0x164e || devid == 0x1681;
++	return devid == 0x164e || devid == 0x13c0 || devid == 0x1681;
+ }
+ 
+ static uint32_t rembrandtPciRevision(void *dev, uint64_t off, uint32_t value) {
+@@ -1139,7 +1167,7 @@ static uint16_t wrapPciRead16(void *dev, uint64_t off) {
+ 
+ static uint32_t wrapPciRead32(void *dev, uint64_t off) {
+ 	auto v = FunctionCast(wrapPciRead32, orgPciRead32)(dev, off);
+-	if (off == kIOPCIConfigVendorID && (v == 0x164e1002 || v == 0x16811002)) {
++	if (off == kIOPCIConfigVendorID && (v == 0x164e1002 || v == 0x13c01002 || v == 0x16811002)) {
+ 		if (!gDevidLogged)
+ 			gDevidLogged = true, LOG("pcidevid: config read32 %08x -> 73ff1002", v);
+ 		v = 0x73ff1002;
+@@ -1219,6 +1247,7 @@ static void pluginStart() {
+ 		sleepRoute(patcher);
+ 		umdRoute(patcher);
+ 		diskLogStart(patcher);
++		vramTrimStart();
+ 		ptScanInit(patcher);
+ 	});
+ }
+diff --git a/src/RembrandtGfx/probe.cpp b/src/RembrandtGfx/probe.cpp
+index cbbcff2..66a349a 100644
+--- a/src/RembrandtGfx/probe.cpp
++++ b/src/RembrandtGfx/probe.cpp
+@@ -9,6 +9,7 @@
+ extern "C" unsigned int ml_phys_read_64(addr64_t paddr64);
+ 
+ volatile bool gKiqSleepSkip;
++volatile bool gHwAllocationsEnabled;
+ 
+ namespace {
+ 
+@@ -82,6 +83,8 @@ uint64_t wrapInitVRAMInfo(uint64_t self, uint64_t b, uint64_t c, uint64_t d, uin
+ uint64_t wrapEnableAllocations(uint64_t self, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
+ 	dumpHWMem("enableAllocations", self);
+ 	auto r = reinterpret_cast<Fn6>(orgEnableAllocations)(self, b, c, d, e, f);
++	if (r & 0xFF)
++		gHwAllocationsEnabled = true;
+ 	LOG("enableAllocations = %llx", r & 0xFF);
+ 	vmWatchStart();
+ 	return r;
+@@ -201,6 +204,22 @@ uint64_t wrapCollectStb(uint64_t self, uint64_t info, uint64_t c, uint64_t d, ui
+ 	return 0;
+ }
+ 
++// Optional diagnostic workaround (-rmbskipwakefinish): skip finishAllStamps() inside
++// post-boot messageAccelerator(27). Disabled by default once rogue IONDRVFramebuffer on PEGP@0
++// is blocked via AAPL,iokit-ignore-ndrv so IOGraphicsFamily properly disables the accelerator
++// during sleep and no WindowServer jobs are in flight during FB1::doWake().
++mach_vm_address_t orgFinishAllStamps;
++bool gSkipWakeFinishStamps;
++uint64_t wrapFinishAllStamps(uint64_t self, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
++	if (gInWakeMsgAccel27 && gSkipWakeFinishStamps) {
++		static uint32_t skips;
++		skips++;
++		LOG("wake: skipped AMDAccelEventMachine::finishAllStamps (#%u) inside messageAccelerator(27)", skips);
++		return 0;
++	}
++	return reinterpret_cast<Fn6>(orgFinishAllStamps)(self, b, c, d, e, f);
++}
++
+ #define PROBE_TRACE(name)                                                                     \
+ 	mach_vm_address_t org_##name;                                                            \
+ 	uint64_t wrap_##name(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) { \
+@@ -420,6 +439,52 @@ uint64_t callSlot(uint64_t obj, uint32_t slot) {
+ 	return reinterpret_cast<uint64_t (*)(uint64_t)>((*reinterpret_cast<uint64_t **>(obj))[slot / 8])(obj);
+ }
+ 
++// S0ix (Deep Idle) symmetric hardware powerOff/powerUp keep-alive:
++// Because the APU never loses power across S0ix and wrapTtlPowerDown/Up keeps TTL/PSP/BGM alive,
++// running AMDHardware::powerOff() -> stopHWEngines() -> _gc_destroy_kiq_queue_10_3 halts MEC (0xf55)
++// and releases KIQ COS memory; without a full TTL::powerUp() GC re-init on wake, KIQ submissions
++// then time out (5s Stamp Timeout) and Accel::powerUpHW() aborts before setMemoryAllocationsEnabled(true).
++// Keep engines/KIQ/VMIDs alive across S0ix: powerOff only disables interrupts and clears Apple's
++// powered-up state flags (0x30c/0x30f/0x318 + status bits 0xe0), and powerUp restores them so
++// Accel::powerUpHW() re-enables memory allocations and FB1::doWake() re-enables interrupts cleanly.
++// Boot, runtime GPU restarts (after HasPoweredOn), and shutdown/restart remain untouched.
++mach_vm_address_t orgHwPowerOff, orgHwPowerUp;
++uint64_t wrapHwPowerOff(uint64_t hw, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
++	if (gInSleepDown && checkKernelArgument("-rmbnos3psp") && !checkKernelArgument("-rmbhwpoweroff")) {
++		LOG("hw-sleep: keeping GPU engines/KIQ alive across S0ix (disableInterrupts only)");
++		if (hw && (*reinterpret_cast<uint8_t *>(hw + 0x30f) & 1)) {
++			callSlot(hw, 0x220);  // AMDHardware::disableInterrupts()
++		}
++		if (hw) {
++			*reinterpret_cast<uint8_t *>(hw + 0x30c) = 0;
++			*reinterpret_cast<uint8_t *>(hw + 0x30f) = 0;
++			*reinterpret_cast<uint8_t *>(hw + 0x318) = 0;
++			setStatusBit(hw, 0x00e0, false);
++		}
++		gHwS0ixKeptAlive = true;
++		return 1;
++	}
++	return reinterpret_cast<Fn6>(orgHwPowerOff)(hw, b, c, d, e, f);
++}
++
++uint64_t wrapHwPowerUp(uint64_t hw, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
++	if (gHwS0ixKeptAlive && checkKernelArgument("-rmbnos3psp") && !checkKernelArgument("-rmbhwpoweroff")) {
++		gHwS0ixKeptAlive = false;
++		LOG("hw-wake: S0ix fast resume (engines/KIQ kept alive; restoring state flags)");
++		applyGcGolden();
++		syncSdmaAddrConfig("s0ix-wake");
++		if (hw) {
++			*reinterpret_cast<uint8_t *>(hw + 0x30c) = 1;
++			*reinterpret_cast<uint8_t *>(hw + 0x30f) = 1;
++			*reinterpret_cast<uint8_t *>(hw + 0x318) = 1;
++			*reinterpret_cast<uint32_t *>(hw + 0x205e4) = 0;
++			setStatusBit(hw, 0x00e0, true);
++		}
++		return 1;
++	}
++	return reinterpret_cast<Fn6>(orgHwPowerUp)(hw, b, c, d, e, f);
++}
++
+ // AMDHardware::powerUpHWEngines: engines[0..10] at +0x3b0, each ->powerUp (slot 0x138).
+ uint64_t wrapPowerUpHWEngines(uint64_t hw, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t) {
+ 	bool ok = true;
+@@ -1147,6 +1212,7 @@ void probeRouteAccel(KernelPatcher &patcher, size_t index, mach_vm_address_t add
+ 	patchIgpuLowPower(address, size);
+ 	gKeepScanoutDcc = checkKernelArgument("-rmbscandcc");
+ 	gAllowStb = checkKernelArgument("-rmballowstb");
++	gSkipWakeFinishStamps = checkKernelArgument("-rmbskipwakefinish");
+ 	gGetHWChannelEngineRing = patcher.solveSymbol(index,
+ 		"__ZN26AMDRadeonX6000_AMDHardware12getHWChannelE20_eAMD_HW_ENGINE_TYPE18_eAMD_HW_RING_TYPE", address, size);
+ 	patcher.clearError();
+@@ -1158,6 +1224,7 @@ void probeRouteAccel(KernelPatcher &patcher, size_t index, mach_vm_address_t add
+ 		{"__ZN26AMDRadeonX6000_AMDHardware18updateHWInfoClocksEv", wrapUpdateHWInfoClocks, orgUpdateHWInfoClocks},
+ 		{"__ZNK36AMDRadeonX6000_AMDAccelResourceAddr221shouldAllocScanoutDccEjjjj", wrapShouldAllocScanoutDcc, orgShouldAllocScanoutDcc},
+ 		{"__ZN32AMDRadeonX6000_AMDNavi23Hardware11collect_stbEP10AmdStbInfo", wrapCollectStb, orgCollectStb},
++		{"__ZN35AMDRadeonX6000_AMDAccelEventMachine15finishAllStampsEv", wrapFinishAllStamps, orgFinishAllStamps},
+ 		{"__ZN37AMDRadeonX6000_AMDGraphicsAccelerator9powerUpHWEv", wrap_AccelPowerUpHW, org_AccelPowerUpHW},
+ 		{"__ZN32AMDRadeonX6000_AMDNavi23Hardware7powerUpEv", wrap_Navi23HwPowerUp, org_Navi23HwPowerUp},
+ 		{"__ZN26AMDRadeonX6000_AMDHWMemory15setVirtualSpaceEP18IOMemoryDescriptor", wrap_HWMemSetVirtualSpace, org_HWMemSetVirtualSpace},
+@@ -1169,6 +1236,8 @@ void probeRouteAccel(KernelPatcher &patcher, size_t index, mach_vm_address_t add
+ 		{"__ZN35AMDRadeonX6000_AMDGFX10KIQHWChannel21submitMapQueuesPacketE18_eAMD_HW_RING_TYPEjyPK18AMD_PM4_QUEUE_SPECy", wrap_KIQMapQueues, org_KIQMapQueues},
+ 		{"__ZN32AMDRadeonX6000_AMDGFX10PM4Engine18waitForActiveValueE18_eAMD_HW_RING_TYPEbb", wrap_PM4WaitForActive, org_PM4WaitForActive},
+ 		{"__ZN26AMDRadeonX6000_AMDHWMemory17adjustVRAMAddressEy", wrapAdjustVRAMAddress},
++		{"__ZN26AMDRadeonX6000_AMDHardware8powerOffEv", wrapHwPowerOff, orgHwPowerOff},
++		{"__ZN26AMDRadeonX6000_AMDHardware7powerUpEv", wrapHwPowerUp, orgHwPowerUp},
+ 		{"__ZN26AMDRadeonX6000_AMDHardware16powerUpHWEnginesEv", wrapPowerUpHWEngines},
+ 		{"__ZN28AMDRadeonX6000_AMDRTHardware12getHWChannelE18_eAMD_CHANNEL_TYPE11SS_PRIORITYj", wrapRTGetHWChannel, orgRTGetHWChannel},
+ 		{"__ZN26AMDRadeonX6000_AMDHardware14startHWEnginesEv", wrapStartHWEngines},
+@@ -1234,5 +1303,11 @@ void probeRouteAccel(KernelPatcher &patcher, size_t index, mach_vm_address_t add
+ 		patcher.clearError();
+ 		LOG("submitscan: page-table census around the first user command buffer");
+ 	}
++	vramProfRoute(patcher, index, address, size);
+ 	LOG("accel probes installed");
+ }
++
++void vramProfGetAllocLow(uint32_t &events, uint32_t &saved) {
++	events = __atomic_load_n(&gAllocLowEvents, __ATOMIC_RELAXED);
++	saved = __atomic_load_n(&gAllocLowSuccesses, __ATOMIC_RELAXED);
++}
+diff --git a/src/RembrandtGfx/rmb.hpp b/src/RembrandtGfx/rmb.hpp
+index b5c9705..c4d0cfd 100644
+--- a/src/RembrandtGfx/rmb.hpp
++++ b/src/RembrandtGfx/rmb.hpp
+@@ -7,6 +7,7 @@
+ #include <Headers/kern_patcher.hpp>
+ #include <IOKit/IOMessage.h>
+ #include <IOKit/pwr_mgt/IOPM.h>
++#include <mach/kmod.h>
+ 
+ // Kernel printf reaches the serial port (boot-arg serial=3) for the whole boot; IOLog stops being
+ // mirrored there once os_log takes over, and kprintf only works early.
+@@ -33,6 +34,8 @@ void smnWrite(uint32_t byteAddr, uint32_t value);
+ void applyGcGolden();
+ void haltGfxEngines(const char *why);
+ void smuExitReset(const char *tag);
++void smuAllowGfxOff(const char *when);
++void smuDisallowGfxOff(const char *when);
+ void startGoldenGuard();
+ void diskLogStart(KernelPatcher &patcher);
+ void dumpAmdMca();
+@@ -57,6 +60,12 @@ inline bool sleepEntering(UInt32 type, void *arg) {
+ }
+ // WillSleep..startKIQ/wake: Apple's KIQ submits fail at once instead of waiting 5 s on the MEC.
+ extern volatile bool gKiqSleepSkip;
++// True between sleepEntering() and wake/HasPoweredOn (shared by firmware.cpp and probe.cpp).
++extern volatile bool gInSleepDown;
++// True when wrapHwPowerOff() kept GPU engines/KIQ alive across S0ix (paired with wrapHwPowerUp()).
++extern volatile bool gHwS0ixKeptAlive;
++// True while inside post-boot messageAccelerator(27 = 0x1b) during FB1::doWake().
++extern volatile bool gInWakeMsgAccel27;
+ void diskLogSync(unsigned ms);
+ void syncSdmaAddrConfig(const char *when);
+ void dmubPollerStart();
+@@ -68,6 +77,8 @@ uint32_t vbiosSmcLastArg();
+ void edpPanelPowerLost();
+ // System shutdown/sleep is coming: let DAL turn the eDP panel off for real (nullptr: stop).
+ void edpAllowPowerOff(const char *why);
++// S0ix eDP/DMUB wake diagnostic trace (pure logging, no PHY/MMIO side effects).
++void edpWakeTrace(const char *tag, bool armBudget);
+ // Send the panel power-off DAL sent earlier (and we NULLed) ourselves, before shutdown resets the GPU.
+ void edpPowerOffNow(const char *why);
+ // Post-S3: re-trigger a panel connect if WindowServer leaves the display on with no OTG running.
+@@ -161,3 +172,26 @@ void umdRoute(KernelPatcher &patcher);
+ void nvCopyPatch(mach_vm_address_t address, size_t size);  // nvcopy.cpp: NullMoth copy loop
+ void nvRemovablePatch(mach_vm_address_t address, size_t size);  // nvcopy.cpp: mark NVAccel isRemovable=1
+ void nvHotplugWatchStart();  // nvcopy.cpp: auto-arm NVRM/NVAccel on external FB publish
++
++// vtrim.cpp + vramprof.cpp: Phase A1 VRAM orphan trim & read-only residency profiler.
++extern volatile bool gHwAllocationsEnabled;
++kmod_info_t *rmbKmodList();
++bool rmbFileRead(const char *path, char *buf, size_t n, int64_t *mtime);
++struct VtrimSnap {
++	bool active, enabled;
++	uint32_t reserveMb, passes, pruned, busy, skipped, pressure;
++	uint64_t totalB, freeB, orphanB, freedB, maxHoldUs;
++};
++void vramTrimStart();
++void vramTrimSnap(VtrimSnap &out);
++void vramProfRoute(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size);
++void vramProfGetAllocLow(uint32_t &events, uint32_t &saved);
++struct SmuClkSnap {
++	bool ready;
++	bool smn;
++	uint32_t minMhz;
++	uint32_t curMhz;
++	uint32_t lastResp;
++	uint32_t lastArg;
++};
++void smuClkSnap(SmuClkSnap &out);
+diff --git a/src/RembrandtGfx/smu.cpp b/src/RembrandtGfx/smu.cpp
+index 6a13888..b072065 100644
+--- a/src/RembrandtGfx/smu.cpp
++++ b/src/RembrandtGfx/smu.cpp
+@@ -7,6 +7,11 @@
+ 
+ #include "rmb.hpp"
+ #include <IOKit/IOLib.h>
++#include <IOKit/IOLocks.h>
++#include <libkern/sysctl.h>
++#include <sys/sysctl.h>
++
++extern "C" boolean_t PE_parse_boot_argn(const char *arg_string, void *arg_ptr, int max_arg);
+ 
+ namespace {
+ 
+@@ -24,8 +29,18 @@ bool gUseSmn = true;  // Raphael SMN mailbox accessed via PCIE_INDEX2/PCIE_DATA2
+ uint32_t PPSMC_MSG_TestMessage = 0x01;
+ uint32_t PPSMC_MSG_GetSmuVersion = 0x02;
+ uint32_t PPSMC_MSG_GfxDeviceDriverReset = 0x0A;
++uint32_t PPSMC_MSG_GetGfxclkFrequency = 0x0F;
++uint32_t PPSMC_MSG_SetSoftMaxGfxClk = 0x14;
++uint32_t PPSMC_MSG_SetHardMinGfxClk = 0x15;
++uint32_t PPSMC_MSG_AllowGfxOff = 0x16;
+ uint32_t PPSMC_MSG_DisallowGfxOff = 0x17;
+ 
++IOLock *gSmuLock;
++volatile bool gSmuReady;
++int gGfxClkMinMhz = 0;  // 0 = stock DPM (400 MHz min); 400..2200 = SMU SetHardMinGfxClk floor
++uint32_t gSmuLastResp, gSmuLastArg;
++bool gSmuSysctlReg;
++
+ static uint32_t smuRead(uint32_t reg) {
+ 	return gUseSmn ? smnRead(reg << 2) : mmioRead(reg);
+ }
+@@ -48,7 +63,7 @@ bool waitResp(uint32_t &resp, int ms = 1000) {
+ }
+ 
+ // Returns the PMFW response (1 = OK); the result argument is read back into arg.
+-uint32_t sendMsg(uint32_t msg, uint32_t &arg, int ms = 1000) {
++uint32_t sendMsgLocked(uint32_t msg, uint32_t &arg, int ms = 1000) {
+ 	uint32_t resp;
+ 	if (!waitResp(resp)) {
+ 		LOG("smu: mailbox busy before msg %#x", msg);
+@@ -65,6 +80,49 @@ uint32_t sendMsg(uint32_t msg, uint32_t &arg, int ms = 1000) {
+ 	return resp;
+ }
+ 
++uint32_t sendMsg(uint32_t msg, uint32_t &arg, int ms = 1000) {
++	if (gSmuLock) IOLockLock(gSmuLock);
++	uint32_t resp = sendMsgLocked(msg, arg, ms);
++	if (gSmuLock) IOLockUnlock(gSmuLock);
++	return resp;
++}
++
++// Phase A3: apply SMU 13.0.5 GFXCLK min floor (0 -> restore 400 MHz stock floor; 400..2200 -> MHz).
++bool applyGfxClkMin(uint32_t mhz, const char *why) {
++	if (!gSmuReady || !gUseSmn || !mmioAvailable())
++		return false;
++	uint32_t floorMhz = (mhz == 0) ? 400u : (mhz < 400u ? 400u : (mhz > 2200u ? 2200u : mhz));
++	if (gSmuLock) IOLockLock(gSmuLock);
++	if (mhz > 0) {
++		uint32_t maxArg = 2200u;
++		sendMsgLocked(PPSMC_MSG_SetSoftMaxGfxClk, maxArg, 500);
++	}
++	uint32_t arg = floorMhz;
++	uint32_t resp = sendMsgLocked(PPSMC_MSG_SetHardMinGfxClk, arg, 500);
++	gSmuLastResp = resp;
++	gSmuLastArg = arg;
++	if (gSmuLock) IOLockUnlock(gSmuLock);
++	LOG("smuclk(%s): SetHardMinGfxClk(%u MHz) resp=%u arg=%#x", why, floorMhz, resp, arg);
++	return resp == 1;
++}
++
++int sysctlGfxClkMin SYSCTL_HANDLER_ARGS {
++	int val = __atomic_load_n(&gGfxClkMinMhz, __ATOMIC_RELAXED);
++	int err = sysctl_handle_int(oidp, &val, 0, req);
++	if (err || !req->newptr)
++		return err;
++	if (val < 0) val = 0;
++	if (val > 0 && val < 400) val = 400;
++	if (val > 2200) val = 2200;
++	__atomic_store_n(&gGfxClkMinMhz, val, __ATOMIC_RELAXED);
++	if (gSmuReady && gUseSmn)
++		applyGfxClkMin(static_cast<uint32_t>(val), "sysctl");
++	return 0;
++}
++
++SYSCTL_PROC(_debug, OID_AUTO, rmb_gfxclk_min_mhz, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_KERN,
++            nullptr, 0, sysctlGfxClkMin, "I", "RembrandtGfx SMU 13.0.5 GFXCLK hard min MHz (0=stock 400, 400..2200)");
++
+ uint8_t gContext[0x100];  // opaque handle handed back to TTL
+ 
+ const char *const opNames[] {
+@@ -121,12 +179,15 @@ uint64_t smuSwInit(uint64_t in, uint64_t out, uint64_t, uint64_t, uint64_t, uint
+ 		RegArg = MP1Base + 0x292;
+ 		RegResp = MP1Base + 0x29a;
+ 		PPSMC_MSG_GfxDeviceDriverReset = 0x11;
++		PPSMC_MSG_AllowGfxOff = 0x19;
+ 		PPSMC_MSG_DisallowGfxOff = 0x1A;
+ 		arg = 0;
+ 		resp = sendMsg(PPSMC_MSG_GetSmuVersion, arg);
+ 	}
+ 	LOG("smu_sw_init: PMFW version %u.%u.%u (resp %u, smn=%d, msg=%#x)",
+ 		(arg >> 16) & 0xFF, (arg >> 8) & 0xFF, arg & 0xFF, resp, gUseSmn ? 1 : 0, RegMsg);
++	if (resp == 1)
++		gSmuReady = true;
+ 
+ 	// The APU keeps GC/SDMA/CP state across VM runs (and from the host driver): active HQDs, a wedged
+ 	// KIQ, latched errors. Reset the GFX engines the way Linux does on Rembrandt (yellow_carp_mode2_reset)
+@@ -155,6 +216,9 @@ uint64_t smuHwInit(uint64_t handle, uint64_t in, uint64_t out, uint64_t, uint64_
+ 		return 1;
+ 	// Keep GFX powered while the PSP/RLC/GC bring-up below us pokes its registers.
+ 	disableGfxOff("smu_hw_init");
++	int bootMin = __atomic_load_n(&gGfxClkMinMhz, __ATOMIC_RELAXED);
++	if (bootMin >= 400 && bootMin <= 2200)
++		applyGfxClkMin(static_cast<uint32_t>(bootMin), "boot");
+ 	applyGcGolden();
+ 	startGoldenGuard();
+ 	dmubPollerStart();
+@@ -209,7 +273,47 @@ void smuExitReset(const char *tag) {
+ 	    mmioRead(0x1260 + 0x0da4), mmioRead(0x1260 + 0x0f48), smuRead(RegResp));
+ }
+ 
++void smuAllowGfxOff(const char *when) {
++	if (__atomic_load_n(&gGfxClkMinMhz, __ATOMIC_RELAXED) > 400)
++		applyGfxClkMin(0, "pre-sleep");
++	uint32_t arg = 0;
++	auto resp = sendMsg(PPSMC_MSG_AllowGfxOff, arg, 1000);
++	LOG("%s: AllowGfxOff(0x%x) resp %u arg %#x", when, PPSMC_MSG_AllowGfxOff, resp, arg);
++}
++
++void smuDisallowGfxOff(const char *when) {
++	disableGfxOff(when);
++	int want = __atomic_load_n(&gGfxClkMinMhz, __ATOMIC_RELAXED);
++	if (want >= 400 && want <= 2200)
++		applyGfxClkMin(static_cast<uint32_t>(want), "wake");
++}
++
++void smuClkSnap(SmuClkSnap &out) {
++	out.ready = gSmuReady;
++	out.smn = gUseSmn;
++	out.minMhz = static_cast<uint32_t>(__atomic_load_n(&gGfxClkMinMhz, __ATOMIC_RELAXED));
++	out.curMhz = 0;
++	out.lastResp = gSmuLastResp;
++	out.lastArg = gSmuLastArg;
++	if (gSmuReady && gUseSmn && mmioAvailable()) {
++		uint32_t arg = 0;
++		if (sendMsg(PPSMC_MSG_GetGfxclkFrequency, arg, 100) == 1)
++			out.curMhz = arg;
++	}
++}
++
+ void smuRoute(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
++	if (!gSmuLock)
++		gSmuLock = IOLockAlloc();
++	int argClk = 0;
++	if (PE_parse_boot_argn("rmbgfxclk", &argClk, sizeof(argClk))) {
++		if (argClk >= 400 && argClk <= 2200)
++			gGfxClkMinMhz = argClk;
++	}
++	if (!gSmuSysctlReg) {
++		sysctl_register_oid(&sysctl__debug_rmb_gfxclk_min_mhz);
++		gSmuSysctlReg = true;
++	}
+ 	KernelPatcher::RouteRequest requests[] {
+ 		{"_smu_sw_init", smuSwInit},
+ 		{"_smu_hw_init", smuHwInit},
+diff --git a/src/RembrandtGfx/umdpatch.cpp b/src/RembrandtGfx/umdpatch.cpp
+index 30cddad..753e528 100644
+--- a/src/RembrandtGfx/umdpatch.cpp
++++ b/src/RembrandtGfx/umdpatch.cpp
+@@ -72,10 +72,24 @@ const uint8_t aboutPat2[15] {
+ constexpr size_t aboutPatStride = 0x45;
+ const uint8_t nop6[6] {0x90, 0x90, 0x90, 0x90, 0x90, 0x90};
+ 
+-bool gDoXor, gDoPcAlloc, gDoDpd, gDoAboutDual;
++// 5. QuartzCore non-Apple-Silicon 128-pass synchronous finish() wall bypass:
++//    CA::OGL::new_metal_context sets 0xe38(%r15) = 0x80 (128) when appleGPUFamily <= 3,
++//    forcing MetalContext::set_surface to call finish() -> waitUntilCompleted every 128 offscreen
++//    render passes (observed blocking 77% of ws_main_thread CGXUpdateDisplay in Tahoe Stage Manager).
++//    Zeroing the immediate (0x80 -> 0x00) makes set_surface fall through to Apple's native
++//    0x3f8 = 64 async flush(true) path, matching Apple Silicon while keeping explicit finish() intact.
++//    Opt-out: `-rmbnoqcasync`.
++const uint8_t qcSyncPat[31] {
++    0x41, 0x83, 0xbf, 0x78, 0x0f, 0x00, 0x00, 0x03, 0x7f, 0x15, 0x41, 0xf6, 0x87, 0x35, 0x0e, 0x00,
++    0x00, 0x04, 0x75, 0x0b, 0x41, 0xc7, 0x87, 0x38, 0x0e, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00,
++};
++constexpr size_t qcSyncImmOff = 27;
++const uint8_t qcZero[1] {0x00};
++
++bool gDoXor, gDoPcAlloc, gDoDpd, gDoAboutDual, gDoQcAsync;
+ mach_vm_address_t orgCsValidateRange;
+ mach_vm_address_t orgCsValidatePage;
+-uint32_t gXorPatched, gPcAllocPatched, gDpdPatched, gAboutDualPatched;
++uint32_t gXorPatched, gPcAllocPatched, gDpdPatched, gAboutDualPatched, gQcAsyncPatched;
+ 
+ bool writeBytes(uint8_t *at, const uint8_t *rep, size_t len) {
+ 	if (MachInfo::setKernelWriting(true, KernelPatcher::kernelWriteLock) != KERN_SUCCESS)
+@@ -169,6 +183,17 @@ void patchPage(memory_object_offset_t fileOff, const void *data, size_t size) {
+ 				    (unsigned long long)(fileOff + o), gAboutDualPatched);
+ 		}
+ 	}
++
++	// 5. QuartzCore 128-pass sync finish() wall -> 0 (native 64-pass async flush)
++	if (gDoQcAsync && size >= sizeof(qcSyncPat)) {
++		for (size_t o = 0, end = size - sizeof(qcSyncPat); o <= end; o++) {
++			if (p[o] != 0x41 || memcmp(p + o, qcSyncPat, sizeof(qcSyncPat)))
++				continue;
++			if (writeBytes(p + o + qcSyncImmOff, qcZero, sizeof(qcZero)) && ++gQcAsyncPatched <= 8)
++				LOG("umd: QuartzCore new_metal_context 0xe38 0x80 -> 0x00 (file off 0x%llx, #%u)",
++				    (unsigned long long)(fileOff + o + qcSyncImmOff), gQcAsyncPatched);
++		}
++	}
+ }
+ 
+ boolean_t wrapCsValidateRange(void *vp, memory_object_t pager, memory_object_offset_t off, const void *data,
+@@ -194,7 +219,8 @@ void umdRoute(KernelPatcher &patcher) {
+ 	gDoPcAlloc = !checkKernelArgument("-rmbnopcalloc7e");
+ 	gDoDpd = !checkKernelArgument("-rmbnodpdpatch");
+ 	gDoAboutDual = !checkKernelArgument("-rmbnoaboutdualgpu");
+-	if (!gDoXor && !gDoPcAlloc && !gDoDpd && !gDoAboutDual)
++	gDoQcAsync = !checkKernelArgument("-rmbnoqcasync");
++	if (!gDoXor && !gDoPcAlloc && !gDoDpd && !gDoAboutDual && !gDoQcAsync)
+ 		return;
+ 	KernelPatcher::RouteRequest req[] {
+ 		{"_cs_validate_page", wrapCsValidatePage, orgCsValidatePage},
+@@ -203,7 +229,8 @@ void umdRoute(KernelPatcher &patcher) {
+ 	if (!patcher.routeMultipleLong(KernelPatcher::KernelID, req, arrsize(req)))
+ 		LOG("umd: failed to route cs_validate_page/range (err %d)", patcher.getError());
+ 	else
+-		LOG("umd: page patches installed (xor0=%u pcAlloc7e=%u dpdGmux=%u aboutDual=%u)",
+-		    gDoXor ? 1u : 0u, gDoPcAlloc ? 1u : 0u, gDoDpd ? 1u : 0u, gDoAboutDual ? 1u : 0u);
++		LOG("umd: page patches installed (xor0=%u pcAlloc7e=%u dpdGmux=%u aboutDual=%u qcAsync=%u)",
++		    gDoXor ? 1u : 0u, gDoPcAlloc ? 1u : 0u, gDoDpd ? 1u : 0u, gDoAboutDual ? 1u : 0u,
++		    gDoQcAsync ? 1u : 0u);
+ 	patcher.clearError();
+ }

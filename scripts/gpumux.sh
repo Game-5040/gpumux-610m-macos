@@ -295,7 +295,7 @@ apply_efi_profile() {
   local oc="${ESP_MNT}/EFI/OC"
   local cfg="${oc}/config.plist"
 
-  # 1. 部署 GpuMuxSwitch.efi、防唤醒误通电版 SSDT-LPS0.aml 与 SleepHalt.kext v2.12.0
+  # 1. 部署 GpuMuxSwitch.efi、防唤醒误通电版 SSDT-LPS0.aml 与 SleepHalt.kext v2.12.1
   [ -f "${EFI_DRV_SRC}" ] || die "缺少 ${EFI_DRV_SRC}（请先运行 bash tools/amd-igpu/gpumux-efi/build.sh）"
   [ -f "${LPS0_SRC}" ] || die "缺少 ${LPS0_SRC}"
   [ -f "${SLEEPHALT_SRC}/Contents/MacOS/SleepHalt" ] || die "缺少 ${SLEEPHALT_SRC}"
@@ -311,7 +311,7 @@ apply_efi_profile() {
   COPYFILE_DISABLE=1 cp -RX "${KEXT_ORIG}" "${oc}/Kexts/ECFanPMIO.kext"
   find "${oc}/Kexts/ECFanPMIO.kext" -name '._*' -delete 2>/dev/null || true
 
-  # 3. Hybrid / iGPU 模式下确保最新 A3.3 RembrandtGfx.kext + SSDT-PNLF.aml（+ igpu 专用 SSDT-DGPU-OFF.aml）在位
+  # 3. Hybrid / iGPU 模式下确保最新 A3.15 RembrandtGfx.kext + SSDT-PNLF.aml 在位
   if [ "${target}" = "hybrid" ] || [ "${target}" = "igpu" ]; then
     [ -f "${RMB_KEXT}/Contents/MacOS/RembrandtGfx" ] || die "缺少 ${RMB_KEXT}"
     [ -f "${PNLF_SRC}" ] || die "缺少 ${PNLF_SRC}"
@@ -335,6 +335,8 @@ cfg_path, target, rom_path = sys.argv[1], sys.argv[2], sys.argv[3]
 pl = plistlib.load(open(cfg_path, "rb"))
 
 IGPU_PATH = "PciRoot(0x0)/Pci(0x8,0x1)/Pci(0x0,0x0)"
+DGPU_PATH = "PciRoot(0x0)/Pci(0x1,0x1)/Pci(0x0,0x0)"
+DGPU_HIDE_KEYS = ("AAPL,iokit-ignore-ndrv", "class-code", "IOName", "name")
 SURGICAL_TAG = "Surgical | _mtrr_update_action / _pat_init | Fix PAT PA6=WB (keep PA2/3/7 UC) | 15.0+"
 USE_IGPU = target in ("hybrid", "igpu")
 
@@ -408,7 +410,10 @@ NM_ALL = {
 }
 pl["Kernel"]["Block"] = [e for e in pl["Kernel"].get("Block", []) if e.get("Identifier") not in NM_ALL]
 
-# (d) DeviceProperties: Hybrid/iGPU 注入 610M VBIOS+spoof，Discrete 清理干净
+# (d) DeviceProperties:
+#   - IGPU_PATH: Hybrid/iGPU 注入 610M VBIOS+spoof，Discrete 清理干净
+#   - DGPU_PATH (PEGP@0 = RTX 5070): 仅 iGPU 模式注入 Dortania 隐藏属性（阻断孤儿 IONDRVFramebuffer 与 60s 开机等待）；
+#     Discrete/Hybrid 模式必须清除这 4 个隐藏键，否则 RTX 5070 被 class-code=ffffffff 屏蔽导致独显无法进系统！
 dp_add = pl["DeviceProperties"]["Add"]
 if USE_IGPU:
     rom = open(rom_path, "rb").read()
@@ -423,6 +428,19 @@ if USE_IGPU:
     }
 else:
     dp_add.pop(IGPU_PATH, None)
+
+if target == "igpu":
+    dgpu_dp = dp_add.setdefault(DGPU_PATH, {})
+    dgpu_dp["AAPL,iokit-ignore-ndrv"] = bytes.fromhex("01000000")
+    dgpu_dp["class-code"] = bytes.fromhex("ffffffff")
+    dgpu_dp["IOName"] = "#display"
+    dgpu_dp["name"] = b"#display\x00"
+else:
+    if DGPU_PATH in dp_add:
+        for k in DGPU_HIDE_KEYS:
+            dp_add[DGPU_PATH].pop(k, None)
+        if not dp_add[DGPU_PATH]:
+            dp_add.pop(DGPU_PATH, None)
 
 # (e) Kernel->Patch: Hybrid/iGPU 用 PA6=WB（610M 必须），Discrete 用原厂 Algrey 15.0+
 patches = [p for p in pl["Kernel"].get("Patch", []) if p.get("Comment") != SURGICAL_TAG]
@@ -464,11 +482,16 @@ drop = {
     "-rmbnousb4sleep", "-rmbnohalt", "-rmbnomode2",
     "-rmbnosleep", "-rmbnodispsleep", "-rmbnolinkwatch",
     "-rmbnopresdiag", "-rmbnodmubpoll", "-rmbnodisklog",
-    "-rmballowgfxoff",
+    "-rmballowgfxoff", "-rmbnos3mode2", "-rmbnos3psp",
+    "-rmbskipwakefinish", "-rmbhwpoweroff", "-rmbnoqcasync",
+    "-rmbnovtrim", "-rmbwakeprobe", "-rmbs0ixtrace",
 }
 args = [
     a for a in args
-    if a not in drop and not a.startswith(("rmbgttspill=", "rmbgttthresh=", "rmbworkingset=", "rmbgfxclk=", "rmbiosurfzc="))
+    if a not in drop and not a.startswith((
+        "rmbgttspill=", "rmbgttthresh=", "rmbworkingset=", "rmbgfxclk=", "rmbiosurfzc=",
+        "iognotifyto=", "msgbuf=",
+    ))
 ]
 nv_common = [
     "nvfb=1", "nvaccel=1", "nvfbheads=4", "-nvkmsnosmooth",
@@ -477,14 +500,15 @@ nv_common = [
 rmb_common = [
     "-lilubetaall",
     "-rmbnousb4sleep", "-rmbnohalt", "-rmbnomode2",
+    "-rmbnos3mode2", "-rmbnos3psp",
     "-rmbnolinkwatch", "-rmbnopresdiag",
-    "-rmbnodisklog", "-rmballowgfxoff",
+    "-rmbnodisklog",
     "rmbgfxclk=1800", "rmbgttspill=1", "rmbgttthresh=200",
 ]
 if target == "hybrid":
     add = nv_common + ["nvfbhotplugpoll=3", "nmxaudio=0"] + rmb_common
 elif target == "igpu":
-    add = ["-nvoff"] + rmb_common
+    add = ["-nvoff", "iognotifyto=10"] + rmb_common
 else:
     add = nv_common + ["nvrmacpibl=1"]
 for a in add:
@@ -554,20 +578,31 @@ doff = [e for e in pl["ACPI"]["Add"] if e.get("Path") == "SSDT-DGPU-OFF.aml" and
 blks = {e.get("Identifier") for e in pl["Kernel"].get("Block", []) if e.get("Enabled")}
 dp = pl["DeviceProperties"]["Add"]
 ba = pl["NVRAM"]["Add"]["7C436110-AB2A-4BBB-A880-FE41995C9F82"].get("boot-args", "").split()
+dgpu_path = "PciRoot(0x0)/Pci(0x1,0x1)/Pci(0x0,0x0)"
+dgpu_hide_keys = ("AAPL,iokit-ignore-ndrv", "class-code", "IOName", "name")
+dgpu_dp = dp.get(dgpu_path, {})
 if target == "igpu":
     assert len(rmb) == 1 and len(weg) == 0 and len(gtp) == 0 and len(pnlf) == 1 and len(doff) == 0
-    assert "-nvoff" in ba and "nvfb=1" not in ba and "nvaccel=1" not in ba and "nvrmacpibl=1" not in ba
+    assert "-nvoff" in ba and "iognotifyto=10" in ba and "nvfb=1" not in ba and "nvaccel=1" not in ba and "nvrmacpibl=1" not in ba
+    assert "-rmbnos3mode2" in ba and "-rmbnos3psp" in ba and "-rmbnodisklog" in ba and "-rmballowgfxoff" not in ba
     assert "PciRoot(0x0)/Pci(0x8,0x1)/Pci(0x0,0x0)" in dp
+    assert dgpu_dp.get("AAPL,iokit-ignore-ndrv") == bytes.fromhex("01000000")
+    assert dgpu_dp.get("class-code") == bytes.fromhex("ffffffff")
+    assert dgpu_dp.get("IOName") == "#display" and dgpu_dp.get("name") == b"#display\x00"
     assert "rmbgttspill=1" in ba and "rmbgttthresh=200" in ba
 elif target == "hybrid":
     assert len(rmb) == 1 and len(weg) == 0 and len(gtp) == 1 and len(pnlf) == 1 and len(doff) == 0
     assert "-nvoff" not in ba and "nvfb=1" in ba and "nvaccel=1" in ba and "nmxaudio=0" in ba
+    assert "-rmbnos3mode2" in ba and "-rmbnos3psp" in ba and "-rmbnodisklog" in ba and "-rmballowgfxoff" not in ba
     assert "PciRoot(0x0)/Pci(0x8,0x1)/Pci(0x0,0x0)" in dp
+    assert not any(k in dgpu_dp for k in dgpu_hide_keys), "Hybrid 模式残留 PEGP@0 隐藏属性"
     assert "rmbgttspill=1" in ba and "rmbgttthresh=200" in ba and "nvrmacpibl=1" not in ba
 else:
     assert len(rmb) == 0 and len(weg) == 1 and len(gtp) == 1 and len(pnlf) == 0 and len(doff) == 0
     assert "-nvoff" not in ba and "nvfb=1" in ba and "nvaccel=1" in ba and "nmxaudio=0" not in ba
     assert "PciRoot(0x0)/Pci(0x8,0x1)/Pci(0x0,0x0)" not in dp
+    assert not any(k in dgpu_dp for k in dgpu_hide_keys), "Discrete 模式残留 PEGP@0 隐藏属性"
+    assert not any(a.startswith(("-rmb", "rmb", "iognotifyto=")) for a in ba), "Discrete 模式残留 rmb/iog 参数"
     assert "nvrmacpibl=1" in ba and "-lilubetaall" not in ba
 PY
 }
@@ -648,7 +683,7 @@ cmd_fix_login_scale() {
   local sub="${2:-apply}"
   need_root "fix-login-scale ${sub}"
   local user_home="${SUDO_USER:+$(dscl . -read "/Users/${SUDO_USER}" NFSHomeDirectory 2>/dev/null | awk '{print $2}')}"
-  [ -n "${user_home}" ] || user_home="/Users/$(stat -f%Su /dev/console 2>/dev/null || echo root)"
+  [ -n "${user_home}" ] || user_home="${HOME}"
   local user_byhost
   user_byhost="$(ls -1 "${user_home}/Library/Preferences/ByHost"/com.apple.windowserver.*.plist 2>/dev/null | head -n 1 || true)"
   [ -n "${user_byhost}" ] || die "找不到用户 WindowServer ByHost 配置 (${user_home}/Library/Preferences/ByHost/)"
@@ -803,11 +838,11 @@ cmd_apply() {
   echo "1. 备份目录: ${bdir}"
   echo "2. OpenCore UEFI 驱动 GpuMuxSwitch.efi + 防唤醒通电 SSDT-LPS0.aml 已部署并 MD5 校验通过"
   if [ "${target}" = "igpu" ]; then
-    echo "3. 内置 EFI 已同步为 iGPU-only (仅核显 610M A3.3 120Hz + -nvoff 禁用全套 NullMoth + 禁用 GPUTemp + SleepHalt v2.12.0)"
+    echo "3. 内置 EFI 已同步为 iGPU-only (仅核显 610M A3.14 120Hz + S0ix 完整修复 + PEGP@0 隐藏 + -nvoff + SleepHalt v2.12.1)"
   elif [ "${target}" = "hybrid" ]; then
-    echo "3. 内置 EFI 已同步为 Hybrid (610M A3.3 120Hz + RTX 5070 在线 + PA6=WB + gttspill=1/200)"
+    echo "3. 内置 EFI 已同步为 Hybrid (610M A3.14 120Hz + RTX 5070 在线 + S0ix 完整修复 + PA6=WB + gttspill=1/200)"
   else
-    echo "3. 内置 EFI 已同步为 Discrete (RTX 5070 240Hz + WhateverGreen + nvrmacpibl=1 + Algrey PAT)"
+    echo "3. 内置 EFI 已同步为 Discrete (RTX 5070 240Hz + 已清 PEGP@0 隐藏属性 + WhateverGreen + nvrmacpibl=1 + Algrey PAT)"
   fi
   if [ "${write_req}" -eq 1 ]; then
     echo "4. 已写入请求文件 \\EFI\\OC\\gpumux.req -> ${target}（BIOS 已在目标模式时将自动跳过冷复位）"
