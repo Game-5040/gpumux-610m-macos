@@ -49,7 +49,7 @@
 - `igpu` 模式下运行期 `D3hot → PG00._OFF` 实测：`01:00.0 VID: 0x10de → 0xffff`、`NVRM=0`、`NMXAudio=0`、`EC gpu: 45°C → 0°C`、`cpu: 58°C → 53°C`。
 - `SetApfsTrimTimeout = 0`：本机 NVMe 开机 `spaceman_scan_free_blocks` 从 **`14.501 s` → `0.000000 s`**。
 
-### 2.4 核显 610M 连续 S0ix 睡眠毕业与醒后黑闪根治（A3.12 + A3.15）
+### 2.4 核显 610M 连续 S0ix 睡眠毕业、醒后黑闪根治与睡眠关背光（A3.12 + A3.15 + A3.16）
 
 1. **连续 S0ix 睡眠/唤醒全通（A3.12 + `SleepHalt v2.12.1` + `PEGP@0` 隐藏）**：
    - **孤儿 `IONDRVFramebuffer` 根因**：`igpu` 模式 `-nvoff` 禁用 NullMoth 后，若未给 `PEGP@0` 注入 `AAPL,iokit-ignore-ndrv` / `class-code=<ffffffff>` / `IOName="#display"` / `name="#display\0"`，兜底 `IONDRVFramebuffer` 挂上独显导致 `IOFramebuffer::systemWork()` 对全系统跳过 `kIOFBNotifyWillSleep`（90 s 超时 + 唤醒后 `WindowServer` 抢发帧撞死锁）并拖慢开机 60 s；仅在 `igpu` 模式隔离注入后，`IOGraphicsFamily` 睡前 ACK 降至 `299 ms`。
@@ -58,3 +58,6 @@
 2. **醒后 ~550 ms 黑闪根治（A3.15）**：
    - `/var/log/displaypolicy/displaypolicyd.6:0:0.log` 实锤：开机时 `AMDRadeonX6000_AmdAgdcServices::getCapabilitiesOfPort` 上报 `kAGDCPortCapability = 0x103141f`（含 `0x1400 = FEC | DSC`），但 DCN 3.1.4 在 Navi23 DAL 下从未跑起 FEC（开机即报 `ERROR: FEC is NOT running, based on running indicator`）；每次 S0ix 唤醒 `checkLink` 读出 `bitRate 20:20`、`laneCount 4:4`、`status 77/77` 全健康，却仅因 `FEC enabled but not running` 判 `link is bad` 并强行 `FB[0] - OFF` → `DP link down` → ~550 ms 重连。
    - **修复**：挂钩 `getCapabilitiesOfPort`，仅对内部 eDP（`flags & 0x20000`）原子清除 `0x1400`（逃生口 `-rmbkeepfec`）。实机验收：`kAGDCPortCapability: 103001f`、`Sync LinkTrain: SST, 4 lanes @ HBR2 FEC disabled`、`maxBandwidth 17190 Mbps`（`2560×1600 @ 120 Hz 8 bpc` 仅需 `14.10 Gbps`），连续两次唤醒均直接命中 `Port non-scanned FB[ 0 ] link is good` → `Device addr 1.0 is same`，**零下线、零黑闪**。
+3. **睡眠/息屏背光彻底关闭（A3.16）**：
+   - 现场实锤三连击：① `bklt set 0` 被 `setBacklight(0)` 强制抬回 10% 并置 `PsCntl |= 1`（`PANEL_BLON = 1`）；② 36 ms 后 `corebrightnessd` 在 `dsyp == 0` 态写 `linear-brightness` 时被 `wrapPanelDoIntSet` 强翻 `dsyp 0 → 2`，反手把 `BL_PWM_CNTL` 拉回用户亮度；③ `PMDisplaySleep` 早于 `WillSleep` 2 s 致 `eDP POWER_OFF` 被拦，睡眠全程背光常亮。
+   - **修复**：新增 `setBacklightOff` / `backlightSetPower`（逃生口 `-rmbnobloff`），息屏（`bklt/brgt/ABM = 0`）与 `WillSleep` 时清零 `BL_PWM_CNTL` 占空比并仅清除 `PsCntl` bit 0（`PANEL_BLON`: `0x30011 → 0x30010`，保留 bit 4 VDD 不影响 eDP 链路与零黑闪唤醒），在 `gBlOff || gInSleepDown` 时禁止 `wrapPanelDoIntSet` 强翻 `dsyp`，并于 `WillPowerOn` 秒恢复原亮度（静默 Dark Wake 不亮屏）。实机连续两次睡眠/唤醒验收全通。

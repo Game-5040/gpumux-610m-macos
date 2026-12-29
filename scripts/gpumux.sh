@@ -311,7 +311,7 @@ apply_efi_profile() {
   COPYFILE_DISABLE=1 cp -RX "${KEXT_ORIG}" "${oc}/Kexts/ECFanPMIO.kext"
   find "${oc}/Kexts/ECFanPMIO.kext" -name '._*' -delete 2>/dev/null || true
 
-  # 3. Hybrid / iGPU 模式下确保最新 A3.15 RembrandtGfx.kext + SSDT-PNLF.aml 在位
+  # 3. Hybrid / iGPU 模式下确保最新 A3.16 RembrandtGfx.kext + SSDT-PNLF.aml 在位
   if [ "${target}" = "hybrid" ] || [ "${target}" = "igpu" ]; then
     [ -f "${RMB_KEXT}/Contents/MacOS/RembrandtGfx" ] || die "缺少 ${RMB_KEXT}"
     [ -f "${PNLF_SRC}" ] || die "缺少 ${PNLF_SRC}"

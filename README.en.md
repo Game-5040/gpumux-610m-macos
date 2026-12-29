@@ -42,6 +42,7 @@ Verified hardware: **HP OMEN 16-ap1xxx (Board `8F06`, BIOS `F.03`) · AMD Ryzen 
 5. **Surgical PAT `PA6 = WB` Kernel Patch** (`gpumux.sh`): sets only `PA6 = WB` while keeping `PA2/3/7 = UC`, delivering `28.2 GB/s` VRAM and `26.8 GB/s` GART bandwidth without breaking NullMoth `NVRM` MMIO.
 6. **Reliable Consecutive S0ix Sleep/Wake on 610M (`A3.12` + `SleepHalt v2.12.1`)** (`firmware.cpp`, `display.cpp`): symmetric S0ix keep-alive for `AmdTtlServices` / `AMDHardware::powerOff/powerUpHW` (eliminates 5 s KIQ stamp timeouts and TMR teardown), synchronous DMCUB reset handling in `wrapWrite(DmcubCntl/DmcubInbox1Wptr)` (fixes the 10 ms race where `checkDmubStall()` read `RDPCSTX0` from CPU and killed PHY A on the 2nd sleep), and `PEGP@0` hide keys in `igpu` mode. Consecutive S1/S2/S3+ sleep/wake passes 100% with zero DMCUB stalls and zero KIQ timeouts.
 7. **Zero Post-Wake Black Flash (`A3.15`)** (`display.cpp`, opt-out `-rmbkeepfec`): hooks `AMDRadeonX6000_AmdAgdcServices::getCapabilitiesOfPort` and clears `0x1400` (`bit 10 FEC | bit 12 DSC`) **strictly on internal eDP ports (`flags & 0x20000`)**. Because DCN 3.1.4 under Navi23 DAL never starts FEC (`ERROR: FEC is NOT running`), `displaypolicyd` previously failed wake link validation (`FEC enabled but not running`) and offlined/re-onlined `FB[0]` (~550 ms black flash). With `0x1400` cleared, eDP trains uncompressed at `4×HBR2` (`14.10 Gbps < 17.28 Gbps` for `2560×1600 @ 120 Hz` 8 bpc) and hits `displaypolicyd`'s native `link is good` / `Device addr 1.0 is same` fast path with zero flash.
+8. **True Backlight Power-Off During Display & S0ix Sleep (`A3.16`)** (`display.cpp`, `firmware.cpp`, opt-out `-rmbnobloff`): fixes the 3-step bug where `setBacklight(0)` clamped duty to 10% + forced `PANEL_BLON = 1` and `wrapPanelDoIntSet` flipped `dsyp 0 → 2` 36 ms into sleep. On `bklt=0` / `brgt=0` / `ABM=0` / `WillSleep`, zeroes `BL_PWM_CNTL` duty and clears only `PsCntl` bit 0 (`PANEL_BLON`: `0x30011 → 0x30010`, leaving bit 4 panel VDD and eDP link untouched), then restores immediately on `WillPowerOn` (staying dark during lid-closed Dark Wake).
 
 ---
 
@@ -55,12 +56,12 @@ bash uefi/build.sh
 
 > **WARNING**: `Setup+0x0dd` and `AMD_PBS_SETUP+0x002` are verified specifically on **HP OMEN 16-ap1xxx (8F06, BIOS F.03)**. **Do NOT flash/run on other laptops or BIOS versions without first capturing your own NVRAM diff** via `gpumux.sh snap` & `gpumux.sh diff`!
 
-### `RembrandtGfx` A3.15 Patches
+### `RembrandtGfx` A3.16 Patches
 
 ```bash
 git clone https://github.com/Yangcheng811/raphael-610m-gfx.git
 cd raphael-610m-gfx
-git apply /path/to/gpumux-610m-macos/patches/raphael-610m-gfx/rembrandtgfx-a315-fire-range.patch
+git apply /path/to/gpumux-610m-macos/patches/raphael-610m-gfx/rembrandtgfx-a316-fire-range.patch
 cp /path/to/gpumux-610m-macos/patches/raphael-610m-gfx/{vtrim.cpp,vramprof.cpp} src/RembrandtGfx/
 LILU=/path/to/Lilu/Lilu MKSDK=/path/to/MacKernelSDK ./scripts/build-mac.sh
 ```

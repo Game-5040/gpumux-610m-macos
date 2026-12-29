@@ -48,6 +48,7 @@
 | **外科手术式 PAT `PA6=WB` 补丁**（保留 `PA2/3/7=UC`） | `gpumux.sh` (`Kernel->Patch`) | 裸带宽实测 VRAM `28.2 GB/s`、GART `26.8 GB/s`，同时不破坏 NullMoth `NVRM` BAR0/BAR1 MMIO |
 | **610M 连续 S0ix 睡眠/唤醒全通（A3.12）** | `firmware.cpp` + `display.cpp` + `SleepHalt v2.12.1` | 跳过 S0ix 态破坏性 PSP/TTL/HW 销毁与 DMCUB 复位竞态（修复第 2 次睡眠 `RDPCSTX0` 裸读打死 PHY A），`PEGP@0` 隐藏消除孤儿 `IONDRVFramebuffer` 90 s 通知超时；实测连续 S1/S2/S3+ 零 KIQ 超时、零 DMCUB stall、秒醒亮屏 |
 | **醒后 ~550 ms 黑闪根治（A3.15）** | `display.cpp` (`getCapabilitiesOfPort`) | 仅对内部 eDP（`flags & 0x20000`）清除未在 DCN 3.1.4 生效的 `0x1400`（`FEC \| DSC`，逃生口 `-rmbkeepfec`）；唤醒 `displaypolicyd` 命中 `Port non-scanned FB[ 0 ] link is good` → `Device addr 1.0 is same`，**彻底消除醒后下线重连黑闪**（内屏 `1440×900 HiDPI @ 120 Hz` 仅需 `14.10 Gbps < 17.28 Gbps`） |
+| **睡眠/息屏背光彻底熄灭（A3.16）** | `display.cpp` + `firmware.cpp` | 修复 `setBacklight(0)` 强抬 10% + `PANEL_BLON=1` 与 `wrapPanelDoIntSet` 在 `dsyp==0` 强翻亮屏导致睡眠背光常亮的问题；息屏/入睡仅清 `BL_PWM_CNTL` 占空比与 `PsCntl` bit 0（`PANEL_BLON`: `0x30011 → 0x30010`，保留 bit 4 VDD 不伤 eDP 链路，逃生口 `-rmbnobloff`），唤醒 `WillPowerOn` 秒恢复原亮度 |
 
 ---
 
@@ -69,7 +70,7 @@ gpumux-610m-macos/
 │   └── probe-stage.sh                 # QuartzCore 0xe38 内存核验 + WindowServer 采样诊断
 ├── patches/
 │   ├── raphael-610m-gfx/              # 基于 Yangcheng811/raphael-610m-gfx@v1.0.0 (4d5c2c3) 的纯源码补丁
-│   │   ├── rembrandtgfx-a315-fire-range.patch
+│   │   ├── rembrandtgfx-a316-fire-range.patch
 │   │   ├── vtrim.cpp
 │   │   └── vramprof.cpp
 │   └── sleephalt/                     # 基于 Game-5040/s0ix-sleep-macos 的运行期断独显与核显睡眠补丁
@@ -95,12 +96,12 @@ bash uefi/build.sh
 
 > **重要**：`Setup+0x0dd` 与 `AMD_PBS_SETUP+0x002` 是 **HP OMEN 16-ap1xxx（8F06，BIOS F.03）** 的实测偏移。**其他机型 / BIOS 版本切勿直接套用**，请先用 `gpumux.sh snap hybrid` / `snap discrete` / `diff` 抓出本机精确字节偏移后再改源码重编！
 
-### 2. 应用 `RembrandtGfx` A3.15 补丁并编译
+### 2. 应用 `RembrandtGfx` A3.16 补丁并编译
 
 ```bash
 git clone https://github.com/Yangcheng811/raphael-610m-gfx.git
 cd raphael-610m-gfx
-git apply /path/to/gpumux-610m-macos/patches/raphael-610m-gfx/rembrandtgfx-a315-fire-range.patch
+git apply /path/to/gpumux-610m-macos/patches/raphael-610m-gfx/rembrandtgfx-a316-fire-range.patch
 cp /path/to/gpumux-610m-macos/patches/raphael-610m-gfx/{vtrim.cpp,vramprof.cpp} src/RembrandtGfx/
 # 按上游 README 准备 Lilu、MacKernelSDK 与 fw/*.bin 后执行：
 LILU=/path/to/Lilu/Lilu MKSDK=/path/to/MacKernelSDK ./scripts/build-mac.sh

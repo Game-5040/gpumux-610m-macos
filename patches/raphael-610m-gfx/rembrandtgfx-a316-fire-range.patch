@@ -62,7 +62,7 @@ index 3eb40a3..1dc6537 100644
  	if (checkKernelArgument("-rmbnodisklog"))
  		return;
 diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
-index 7a31fb5..44e28e0 100644
+index 7a31fb5..9c7b135 100644
 --- a/src/RembrandtGfx/display.cpp
 +++ b/src/RembrandtGfx/display.cpp
 @@ -397,6 +397,7 @@ constexpr uint32_t DmcubInbox1Wptr = Seg2 + 0x1d6, DmcubInbox1Rptr = Seg2 + 0x1d
@@ -81,7 +81,74 @@ index 7a31fb5..44e28e0 100644
  
  // But kIOMessageSystemWillPowerOff only arrives after "CPU halted", long after DAL's last POWER_OFF
  // (sent at display sleep / WindowServer exit) was NULLed, so nothing turned the panel off and the
-@@ -1192,6 +1194,12 @@ uint32_t dropPowerGating(uint32_t old, uint32_t newWptr) {
+@@ -562,7 +564,8 @@ struct BlRegs {
+ 	uint32_t cntl, period, refDiv1, refDiv2;
+ };
+ BlRegs gBlSaved;
+-bool gNoFwBl, gPanelCntlInit, gLowPwm;
++bool gNoFwBl, gPanelCntlInit, gLowPwm, gNoBlOff;
++volatile bool gBlOff;
+ bool cpuOwnsPwm() { return mmioRead(BlPwmPeriod) & 0xffff; }
+ void dmubBacklight(uint32_t level);
+ 
+@@ -620,8 +623,8 @@ void savePwrseq0() {
+ 	if (!pwrseqProgrammed(p.period, p.blCntl))
+ 		return;
+ 	gPsAlive = true;
+-	if (gPs.period && !(p.cntl & 0x10))  // PANEL_PWRSEQ_TARGET_STATE off: a revive must not power the panel down
+-		p.cntl = gPs.cntl;
++	if (gPs.period && (!(p.cntl & 0x10) || !(p.cntl & 1u) || !(p.blCntl & 0xffffu)))  // never save panel-off/BLON-off/duty-0 as ON snapshot
++		return;
+ 	if (!gPs.period)
+ 		psDiagBoot();
+ 	if (!gPs.period)
+@@ -856,6 +859,7 @@ void psWakeTick() {
+ }
+ 
+ void setBacklight(uint32_t level) {
++	gBlOff = false;
+ 	if (level > 0x10000)
+ 		level = 0x10000;
+ 	uint32_t minLevel = gLowPwm ? (0x10000 / 18) : (0x10000 / 10);
+@@ -930,6 +934,37 @@ void setBacklight(uint32_t level) {
+ 	}
+ }
+ 
++// A3.16: Cut only backlight PWM duty (0) + PANEL_BLON (PsCntl bit 0) for display/system sleep,
++// preserving PANEL_PWRSEQ_TARGET_STATE (bit 4 = panel VDD) so eDP link and S0ix wake stay intact.
++void setBacklightOff(const char *why) {
++	if (gNoBlOff || !mmioAvailable())
++		return;
++	uint32_t per = mmioRead(BlPwmPeriod), cntl = mmioRead(BlPwmCntl), psBefore = mmioRead(PsCntl);
++	if (pwrseqProgrammed(per, cntl)) {
++		savePwrseq0();  // capture last ON state before zeroing duty/BLON
++		mmioWrite(BlPwmLock, mmioRead(BlPwmLock) | 1);
++		mmioWrite(BlPwmCntl, cntl & ~0xffffu);
++		mmioWrite(BlPwmLock, mmioRead(BlPwmLock) & ~1u);
++		uint32_t n = 0;
++		while ((mmioRead(BlPwmLock) & 0x100) && n++ < 1000)
++			IODelay(10);
++		constexpr uint32_t Pwrseq1Off = 0x6c;
++		uint32_t per1 = mmioRead(BlPwmPeriod + Pwrseq1Off), cntl1 = mmioRead(BlPwmCntl + Pwrseq1Off);
++		if (pwrseqProgrammed(per1, cntl1)) {
++			mmioWrite(BlPwmLock + Pwrseq1Off, mmioRead(BlPwmLock + Pwrseq1Off) | 1);
++			mmioWrite(BlPwmCntl + Pwrseq1Off, cntl1 & ~0xffffu);
++			mmioWrite(BlPwmLock + Pwrseq1Off, mmioRead(BlPwmLock + Pwrseq1Off) & ~1u);
++		}
++	}
++	if (psBefore != 0 && (psBefore & 1u))
++		mmioWrite(PsCntl, psBefore & ~1u);  // clear PANEL_BLON (bit 0) only; keep DIGON/VDD (bit 4)
++	bool wasOff = gBlOff;
++	gBlOff = true;
++	if (!wasOff || (psBefore & 1u) || (cntl & 0xffffu))
++		LOG("bl: OFF (%s): BL_PWM_CNTL %x -> %x, PsCntl %x -> %x", why ? why : "?",
++		    cntl, mmioRead(BlPwmCntl), psBefore, mmioRead(PsCntl));
++}
++
+ static bool anyOtgOn() {
+ 	bool on = false;
+ 	for (uint32_t i = 0; i < 4; i++)
+@@ -1192,6 +1227,12 @@ uint32_t dropPowerGating(uint32_t old, uint32_t newWptr) {
  	for (uint32_t s = old; s != newWptr; s = (s + 64) % 0x2000) {
  		uint32_t hdr = vramRead64(ring + s) & 0xFFFFFFFF;
  		uint64_t q = vramRead64(ring + s);
@@ -94,7 +161,7 @@ index 7a31fb5..44e28e0 100644
  		if (prevN < 8)
  			prevCmds[prevN] = q;
  		prevN++;
-@@ -1218,6 +1226,8 @@ uint32_t dropPowerGating(uint32_t old, uint32_t newWptr) {
+@@ -1218,6 +1259,8 @@ uint32_t dropPowerGating(uint32_t old, uint32_t newWptr) {
  				gEdpPowered = true;
  			gEdpOffDone = false;
  			gPanelOffOk = false;
@@ -103,7 +170,20 @@ index 7a31fb5..44e28e0 100644
  		}
  		if (!gKeepFams && (hdr & 0xFF) == 0x4c) {
  			vramWrite32(ring + s, hdr & ~0xFFFFu);
-@@ -1352,9 +1362,15 @@ uint64_t inboxRing() {
+@@ -1241,7 +1284,11 @@ uint32_t dropPowerGating(uint32_t old, uint32_t newWptr) {
+ 					LOG("bl: passed ABM sub %x at [%x] (firmware owns the PWM)", (hdr >> 8) & 0xFF, s);
+ 			} else if (!gKeepAbm && (hdr & 0xFFFF) == 0x0242) {
+ 				vramWrite32(ring + s, hdr & ~0xFFFFu);
+-				setBacklight(vramRead64(ring + s + 8) & 0xFFFFFFFF);
++				uint32_t abmLvl = vramRead64(ring + s + 8) & 0xFFFFFFFF;
++				if (!gNoBlOff && (abmLvl == 0 || gInSleepDown))
++					setBacklightOff("abm=0");
++				else
++					setBacklight(abmLvl);
+ 				if (sendLatePllPd(ring, s))
+ 					real++;
+ 				continue;
+@@ -1352,9 +1399,15 @@ uint64_t inboxRing() {
  	return ((uint64_t)mmioRead(DmcubCw4OffHi) << 32 | mmioRead(DmcubCw4OffLo)) - fbBase;
  }
  
@@ -119,7 +199,7 @@ index 7a31fb5..44e28e0 100644
  }
  
  bool dmubInject(const uint32_t *cmd, uint32_t *reply) {
-@@ -1540,20 +1556,27 @@ void logTxDiag(uint32_t newWptr) {
+@@ -1540,20 +1593,27 @@ void logTxDiag(uint32_t newWptr) {
  // hardware WPTR means the firmware is stuck on an earlier one. Once per boot: dump the last DAL
  // register accesses and the PHY A/B, DCCG, DIG1 and DMCUB state, to see what it is waiting for.
  void checkDmubStall() {
@@ -135,12 +215,12 @@ index 7a31fb5..44e28e0 100644
 -	if (dumped || rp == wp)
 +	if (rp == wp) {
 +		gStallLastRp = ~0u;
++		return;
++	}
++	if (gStallDumped)
  		return;
 -	if (rp != lastRp) {  // only a RPTR that hasn't moved for 200 ms counts (NO_WAIT cmds can trail)
 -		lastRp = rp;
-+	}
-+	if (gStallDumped)
-+		return;
 +	if (rp != gStallLastRp) {  // only a RPTR that hasn't moved for 200 ms counts (NO_WAIT cmds can trail)
 +		gStallLastRp = rp;
  		sinceUs = nowUs();
@@ -153,7 +233,7 @@ index 7a31fb5..44e28e0 100644
  	uint64_t fbBase = (uint64_t)(mmioRead(0x1260 + 0x16fc) & 0xFFFFFF) << 24;
  	uint64_t ring = ((uint64_t)mmioRead(DmcubCw4OffHi) << 32 | mmioRead(DmcubCw4OffLo)) - fbBase;
  	uint64_t a = vramRead64(ring + rp), b = vramRead64(ring + rp + 8);
-@@ -1602,11 +1625,13 @@ void checkDmubStall() {
+@@ -1602,11 +1662,13 @@ void checkDmubStall() {
  		LOG("stall:   (header entry_count %u)", count);
  	}
  	dumpFwPhyState("stall");
@@ -172,7 +252,7 @@ index 7a31fb5..44e28e0 100644
  }
  
  uint64_t wrapWrite(uint64_t helper, uint64_t reg, uint64_t val, uint64_t d, uint64_t e, uint64_t f) {
-@@ -1617,36 +1642,56 @@ uint64_t wrapWrite(uint64_t helper, uint64_t reg, uint64_t val, uint64_t d, uint
+@@ -1617,36 +1679,56 @@ uint64_t wrapWrite(uint64_t helper, uint64_t reg, uint64_t val, uint64_t d, uint
  		forceDomainsOn();
  		return 0;
  	}
@@ -249,7 +329,7 @@ index 7a31fb5..44e28e0 100644
  	}
  	uint32_t hw = remap(r, true);
  	auxDalTouch(hw);
-@@ -1850,6 +1895,20 @@ void edpAllowPowerOff(const char *why) {
+@@ -1850,6 +1932,20 @@ void edpAllowPowerOff(const char *why) {
  	LOG("dmub-cmd: eDP POWER_OFF %s (%s)", why ? "allowed" : "blocked again", why ? why : "powered on");
  }
  
@@ -270,7 +350,7 @@ index 7a31fb5..44e28e0 100644
  void edpPowerOffNow(const char *why) {
  	if (gKeepEdpOffAlways || gKeepEdpOff)
  		return;
-@@ -2889,6 +2948,31 @@ uint64_t wrapAgdcLinkCommit(uint64_t self, uint64_t link, uint64_t cfg, uint64_t
+@@ -2889,6 +2985,31 @@ uint64_t wrapAgdcLinkCommit(uint64_t self, uint64_t link, uint64_t cfg, uint64_t
  	return r;
  }
  
@@ -302,7 +382,88 @@ index 7a31fb5..44e28e0 100644
  // presdiag: AmdFbPresenter frame pipeline counters (internal panel at 0.5 fps while a
  // monitor runs on the 5070 Ti = FB:0 handleStuckQueue every ~2 s). Normal path:
  // enqueueTransactions (+0xd8 outstanding) -> transactionVUpdateHandler applies (+0xe0)
-@@ -3463,6 +3547,16 @@ void displayRoute(KernelPatcher &patcher, size_t index, mach_vm_address_t addres
+@@ -3167,6 +3288,10 @@ IOReturn wrapGetAttr(IOService *fb, int32_t conn, uint32_t attr, uintptr_t *valu
+ 
+ IOReturn wrapSetAttr(IOService *fb, int32_t conn, uint32_t attr, uintptr_t value) {
+ 	if (attr == AttrBklt && conn == 0 && isPanelFb(fb)) {
++		if (!gNoBlOff && value == 0) {
++			setBacklightOff("bklt=0");
++			return kIOReturnSuccess;
++		}
+ 		uint32_t v = value > BkltMax ? BkltMax : static_cast<uint32_t>(value);
+ 		gBrgt = (v * BrgtMax + BkltMax / 2) / BkltMax;
+ 		if (gBrgt == 0)
+@@ -3177,10 +3302,18 @@ IOReturn wrapSetAttr(IOService *fb, int32_t conn, uint32_t attr, uintptr_t value
+ 			lastVal = value;
+ 			LOG("bl: bklt set %lu", value);
+ 		}
++		if (!gNoBlOff && gInSleepDown) {
++			setBacklightOff("bklt-in-sleep");
++			return kIOReturnSuccess;
++		}
+ 		setBacklight(static_cast<uint32_t>((uint64_t)v * 0x10000 / BkltMax));
+ 		return kIOReturnSuccess;
+ 	}
+ 	if (attr == AttrBrgt && conn == 0 && isPanelFb(fb)) {
++		if (!gNoBlOff && value == 0) {
++			setBacklightOff("brgt=0");
++			return kIOReturnSuccess;
++		}
+ 		gBrgt = value > BrgtMax ? BrgtMax : static_cast<uint32_t>(value);
+ 		if (gBrgt == 0)
+ 			gBrgt = 1;
+@@ -3190,6 +3323,10 @@ IOReturn wrapSetAttr(IOService *fb, int32_t conn, uint32_t attr, uintptr_t value
+ 			lastVal = value;
+ 			LOG("bl: brgt set %lu", value);
+ 		}
++		if (!gNoBlOff && gInSleepDown) {
++			setBacklightOff("brgt-in-sleep");
++			return kIOReturnSuccess;
++		}
+ 		setBacklight(static_cast<uint32_t>((uint64_t)gBrgt * 0x10000 / BrgtMax));
+ 		return kIOReturnSuccess;
+ 	}
+@@ -3279,7 +3416,7 @@ bool wrapPanelDoIntSet(IOService *panel, OSDictionary *params, const OSSymbol *s
+ 			auto getDsyp = reinterpret_cast<uint16_t (*)(IOService *)>(vt[0x8d8 / sizeof(void *)]);
+ 			auto setDsyp = reinterpret_cast<void (*)(IOService *, uint16_t)>(vt[0x8d0 / sizeof(void *)]);
+ 			uint16_t cur = getDsyp(panel);
+-			if (cur != 2) {
++			if (cur != 2 && (gNoBlOff || (!gBlOff && !gInSleepDown))) {
+ 				setDsyp(panel, 2);
+ 				LOG("bl: AppleIntelPanelA::doIntegerSet(%s=%u): dsyp %u -> 2", name, val, cur);
+ 			}
+@@ -3290,6 +3427,22 @@ bool wrapPanelDoIntSet(IOService *panel, OSDictionary *params, const OSSymbol *s
+ 
+ }  // namespace
+ 
++void backlightSetPower(bool on, const char *why) {
++	if (gNoBlOff || !mmioAvailable())
++		return;
++	if (!on) {
++		setBacklightOff(why);
++		return;
++	}
++	uint32_t psCntl = mmioRead(PsCntl);
++	if (gBlOff || (psCntl != 0 && (psCntl & 1u) == 0)) {
++		uint32_t brgt = currentBrightness();
++		setBacklight(static_cast<uint32_t>((uint64_t)brgt * 0x10000 / BrgtMax));
++		LOG("bl: ON (%s): restored brgt=%u BL_PWM_CNTL=%x PsCntl=%x", why ? why : "?",
++		    brgt, mmioRead(BlPwmCntl), mmioRead(PsCntl));
++	}
++}
++
+ void displayRouteBacklight(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
+ 	if (checkKernelArgument("-rmbnopanel"))
+ 		return;
+@@ -3322,6 +3475,7 @@ void displayRoute(KernelPatcher &patcher, size_t index, mach_vm_address_t addres
+ 	gNoRevive = checkKernelArgument("-rmbnorevive");
+ 	gFwAbmSet = checkKernelArgument("-rmbfwabmset");
+ 	gLowPwm = checkKernelArgument("-rmblowpwm");
++	gNoBlOff = checkKernelArgument("-rmbnobloff");
+ 	gPsWatchOn = checkKernelArgument("-rmbpswatch");
+ 	if (!gInboxLock)
+ 		gInboxLock = IOLockAlloc();
+@@ -3463,6 +3617,16 @@ void displayRoute(KernelPatcher &patcher, size_t index, mach_vm_address_t addres
  			LOG("fbpath: connectionChange hook FAILED (err %d)", patcher.getError());
  		patcher.clearError();
  	}
@@ -336,7 +497,7 @@ index 442a158..9c7bbbb 100644
  		}
  	}
 diff --git a/src/RembrandtGfx/firmware.cpp b/src/RembrandtGfx/firmware.cpp
-index 96c30d0..571b80a 100644
+index 96c30d0..5982aac 100644
 --- a/src/RembrandtGfx/firmware.cpp
 +++ b/src/RembrandtGfx/firmware.cpp
 @@ -10,6 +10,9 @@
@@ -363,12 +524,13 @@ index 96c30d0..571b80a 100644
  		edpAllowPowerOff("shutdown");
  		edpPowerOffNow("shutdown");
  	}
-@@ -58,27 +65,50 @@ IOReturn powerHandler(void *, void *, UInt32 type, IOService *, void *arg, vm_si
+@@ -58,27 +65,53 @@ IOReturn powerHandler(void *, void *, UInt32 type, IOService *, void *arg, vm_si
  			LOG("sleep: from dark wake (capability change drops CPU)");
  		vramCrcStep("sleep");
  		diskLogSleep(true);
 +		gInSleepDown = true;
  		gKiqSleepSkip = true;
++		backlightSetPower(false, "sleep");
  		edpAllowPowerOff("sleep");
 +		edpWakeTrace("sleep-enter", true);
  		gWakeWatchArmed = true;
@@ -379,6 +541,7 @@ index 96c30d0..571b80a 100644
 +		gInSleepDown = false;
 +		gKiqSleepSkip = false;
 +		edpAllowPowerOff(nullptr);  // block wake-training eDP POWER_OFF BEFORE FB0::doWake() runs
++		backlightSetPower(true, "WillPowerOn");
 +		edpWakeTrace("will-power-on", true);
 +		LOG("wake: WillPowerOn -> KIQ skip cleared, eDP POWER_OFF blocked");
 +	}
@@ -389,6 +552,7 @@ index 96c30d0..571b80a 100644
 +		gTtlSleepSkipped = false;
 +		gHwS0ixKeptAlive = false;
  		edpAllowPowerOff(nullptr);  // aborted or finished sleep: wake training OFFs must stay NULLed
++		backlightSetPower(true, "HasPoweredOn");
 +		edpWakeTrace("has-powered-on", false);
  		panelWakeWatch();
  		gEdpLinkPause = false;
@@ -420,7 +584,7 @@ index 96c30d0..571b80a 100644
  	}
  	// Power off: skip the PSP teardown + SMU MODE2. They only existed so the next VM start in the same
  	// host boot could re-init the PSP (dropped); on bare metal PSP/SMU are platform-wide and a MODE2
-@@ -158,9 +188,46 @@ uint64_t wrapPspPowerDown(uint64_t psp, uint64_t flags, uint64_t c, uint64_t d,
+@@ -158,9 +191,46 @@ uint64_t wrapPspPowerDown(uint64_t psp, uint64_t flags, uint64_t c, uint64_t d,
  		gartSave();
  	}
  	vramCrcStep("psp-sleep");
@@ -467,7 +631,7 @@ index 96c30d0..571b80a 100644
  // psp_np_fw_load walks HWLibs' firmware list and asks this which types to load (HWLibs' own type
  // numbering; the PSP failure event tag is this type). Skip Navi 23-only images Rembrandt lacks.
  bool skipFwType(uint32_t type) {
-@@ -262,6 +329,15 @@ void firmwareRoute(KernelPatcher &patcher, size_t index, mach_vm_address_t addre
+@@ -262,6 +332,15 @@ void firmwareRoute(KernelPatcher &patcher, size_t index, mach_vm_address_t addre
  	if (!patcher.routeMultiple(index, reqs, address, size))
  		LOG("fw: failed to route PSP firmware hooks (err %d)", patcher.getError());
  	patcher.clearError();
@@ -728,7 +892,7 @@ index cbbcff2..66a349a 100644
 +	saved = __atomic_load_n(&gAllocLowSuccesses, __ATOMIC_RELAXED);
 +}
 diff --git a/src/RembrandtGfx/rmb.hpp b/src/RembrandtGfx/rmb.hpp
-index b5c9705..c4d0cfd 100644
+index b5c9705..af467e6 100644
 --- a/src/RembrandtGfx/rmb.hpp
 +++ b/src/RembrandtGfx/rmb.hpp
 @@ -7,6 +7,7 @@
@@ -761,16 +925,18 @@ index b5c9705..c4d0cfd 100644
  void diskLogSync(unsigned ms);
  void syncSdmaAddrConfig(const char *when);
  void dmubPollerStart();
-@@ -68,6 +77,8 @@ uint32_t vbiosSmcLastArg();
+@@ -68,6 +77,10 @@ uint32_t vbiosSmcLastArg();
  void edpPanelPowerLost();
  // System shutdown/sleep is coming: let DAL turn the eDP panel off for real (nullptr: stop).
  void edpAllowPowerOff(const char *why);
++// Turn eDP backlight (BL_PWM duty + PANEL_BLON bit 0) off for display/system sleep without cutting panel VDD.
++void backlightSetPower(bool on, const char *why);
 +// S0ix eDP/DMUB wake diagnostic trace (pure logging, no PHY/MMIO side effects).
 +void edpWakeTrace(const char *tag, bool armBudget);
  // Send the panel power-off DAL sent earlier (and we NULLed) ourselves, before shutdown resets the GPU.
  void edpPowerOffNow(const char *why);
  // Post-S3: re-trigger a panel connect if WindowServer leaves the display on with no OTG running.
-@@ -161,3 +172,26 @@ void umdRoute(KernelPatcher &patcher);
+@@ -161,3 +174,26 @@ void umdRoute(KernelPatcher &patcher);
  void nvCopyPatch(mach_vm_address_t address, size_t size);  // nvcopy.cpp: NullMoth copy loop
  void nvRemovablePatch(mach_vm_address_t address, size_t size);  // nvcopy.cpp: mark NVAccel isRemovable=1
  void nvHotplugWatchStart();  // nvcopy.cpp: auto-arm NVRM/NVAccel on external FB publish
