@@ -18,7 +18,10 @@
 | **核显 610M 注入 `CFG_LINK_FIXED_MAP=1`** | 冷启动永久黑屏（无画面）；日志实锤 `AGDP ModesetCallback #2` 返回 `1:1:0` → `notifyModeSet() Invalid return handle: 0` → `MemoryMapFramebuffer (0xe00002c2)` | 本机无 Apple 原厂 AMD GOP，注入后 `initializeFixedDisplayBinding()` 抢先静态绑定 `FB:0` 并导致 `detectDisplayOnLink`/`handleHotPlug` 跳过 AGDC `Event:Notify [8]`；内屏上线后本就已是 `isBuiltIn=YES`，严禁注入 |
 | **屏蔽 `ChangeWakeProbe [80]`（A3.13）试图消醒后黑闪** | 清除了 `ChangeWakeProbe [80]` 事件，但醒后 ~550 ms 黑闪照旧 | 真正触发 `displaypolicyd` 醒后下线 `FB[0]` 的是 `No_Media_Mode exit` → `checkLink` 报 `FEC enabled but not running`（见下文 2.4 节） |
 | **在核显激活态给 `06:00.0` 强写 `PMCSR=3 (D3hot)`** | `igpu` 模式刚进 `IOPlatformSleepAction` 即无 panic 硬件重启 | `AMDRadeonX6000` 正在驱动 `06:00.0` 时由外部强清 BME 并置 D3hot 触发 AMD SoC Sync Flood；`SleepHalt v2.12.1` 默认关闭 `gEnableIgpuD3` 后彻底消失 |
-| **通过 `cs_validate_page` 原地修改 macOS 26 `dyld_shared_cache` 中的 `QuartzCore`（`qcSyncPat`）** | 核显下 Safari 频繁 `EXC_BAD_ACCESS / SIGBUS` 崩溃在 **`QuartzCore + 0x25a76e`**（`CAML::Context::push`，6/6 份 `.ips` 完全一致），内核报 `os.dmgs1 Data hash mismatch for 16384 bytes at offset 221167616` → `error 94 (EBADMSG)` | `dyld_shared_cache_x86_64h` 位于 `UF_COMPRESSED` 封存卷 `os.dmgs1`（16 KB SHA-256 校验块）；原地改第 1 页 `QuartzCore + 0x258ce4` 会污染共享页缓存，导致同一 16 KB 块内第 3 页 `+0x25a000` 缺页校验失败。`gpumux.sh` 现默认加 `-rmbnoqcasync` 彻底根治 Safari 崩溃 |
+| **通过 `cs_validate_page` 原地修改 macOS 26 `dyld_shared_cache` 中的 `QuartzCore`（`qcSyncPat`）** | 核显下 Safari 频繁 `EXC_BAD_ACCESS / SIGBUS` 崩溃在 **`QuartzCore + 0x25a76e`**（`CAML::Context::push`，6/6 份 `.ips` 完全一致），内核报 `os.dmgs1 Data hash mismatch for 16384 bytes at offset 221167616` → `error 94 (EBADMSG)` | `dyld_shared_cache_x86_64h` 位于 `UF_COMPRESSED` 封存卷 `os.dmgs1`（16 KB SHA-256 校验块）；原地改第 1 页 `QuartzCore + 0x258ce4` 会污染共享页缓存，导致同一 16 KB 块内第 3 页 `+0x25a000` 缺页校验失败。现用 `-rmbnoqcasync` + 仅限 `WindowServer` 的 `AMD610MShim` 彻底替代 |
+| **全局改写 `IOAccelerator` `MetalPluginName` 指向 `/Library/GPUBundles/AMD610MShim`** | 沙盒进程 `com.apple.WebKit.GPU`、`nsattributedstringagent` 触发 `Sandbox: deny(1) file-map-executable /Library/GPUBundles/AMD610MShim.bundle` | macOS 26 沙盒禁止 WebKit GPU 进程 mmap `/Library/GPUBundles/` 下的第三方包；在 `probe.cpp` 的 `copyProperty("MetalPluginName")` 中按 `proc_selfname` 仅对 `WindowServer` 返回 `AMD610MShim` 后 Sandbox Deny 降为 **0** |
+| **`igpu` 仅隐藏 `01:00.0 (PEGP@0)` 而未隐藏同桥 `01:00.1 (NHDA@1)`** | 切核显重启后板载 ALC245 外放消失 | `PEGP@0` 隐去 `class-code` 后，Lilu `DeviceInfo` 误将 `01:00.1` (`040300`) 识别为 `audioBuiltinAnalog` 并由 AppleALC 改名为 `HDEF`，抢占真正板载 `GP17/AZAL@0,6`；同步隐藏 `01:00.1` 后恢复正常 |
+| **`AMD610MShim` 对 `WindowServer` 的 `set_surface->finish` 直接空返回（跳过 `waitUntilScheduled`）** | 核显无线随航（`SidecarFix-Xe native420`）下半屏呈大面积绿色花屏并断连 | `CGDisplayStream` 在命令尚未提交至 GPU 队列时就读取同一 `IOSurface` 导致 Y/UV 平面撕裂；改用 `/Users/Shared/rmb-qcshim-waitsched` 降级为 `waitUntilScheduled` 后绿屏彻底消失且 59 fps 顺滑 |
 
 ---
 
@@ -61,3 +64,18 @@
 3. **睡眠/息屏背光彻底关闭（A3.16）**：
    - 现场实锤三连击：① `bklt set 0` 被 `setBacklight(0)` 强制抬回 10% 并置 `PsCntl |= 1`（`PANEL_BLON = 1`）；② 36 ms 后 `corebrightnessd` 在 `dsyp == 0` 态写 `linear-brightness` 时被 `wrapPanelDoIntSet` 强翻 `dsyp 0 → 2`，反手把 `BL_PWM_CNTL` 拉回用户亮度；③ `PMDisplaySleep` 早于 `WillSleep` 2 s 致 `eDP POWER_OFF` 被拦，睡眠全程背光常亮。
    - **修复**：新增 `setBacklightOff` / `backlightSetPower`（逃生口 `-rmbnobloff`），息屏（`bklt/brgt/ABM = 0`）与 `WillSleep` 时清零 `BL_PWM_CNTL` 占空比并仅清除 `PsCntl` bit 0（`PANEL_BLON`: `0x30011 → 0x30010`，保留 bit 4 VDD 不影响 eDP 链路与零黑闪唤醒），在 `gBlOff || gInSleepDown` 时禁止 `wrapPanelDoIntSet` 强翻 `dsyp`，并于 `WillPowerOn` 秒恢复原亮度（静默 Dark Wake 不亮屏）。实机连续两次睡眠/唤醒验收全通。
+
+### 2.5 240 Hz eDP DSC、池化 GTT v2.5、`AMD610MShim` v1.2 与 59 fps 核显随航（A3.17 → A3.22）
+
+1. **240 Hz eDP DSC + 零黑闪 S0ix 唤醒兼得（A3.21，`[已验证]`）**：
+   - 反汇编 `/usr/libexec/displaypolicyd` 证实：`shouldEnableDSC`（`0x10001215a`）仅判断 `kAGDCPortCapability` bit 12（`0x1000`），而 `shouldEnableFEC`（`0x100011f98`）仅判断 bit 10（`0x0400`）。
+   - 新增 `-rmbkeepdsc`（`display.cpp` `wrapGetPortCap` 仅清 `0x0400` 保留 `0x1000` → `0x103101f`），配合上游 3 处 `edp-dsc` 二进制补丁与 `voteDispClk` 1200 MHz，叠加 `DisplayProductID-cd1-240hz`（60/120/165/240 Hz + `ppmm=8.4`）。
+   - 实机验证：`1440×900 (px 2880×1800) @ 240.00 Hz`，`CVDisplayLink` 实测 **`240.12 Hz`（`avg 4.165 ms`, `>6 ms = 0`）**，`displaypolicyd` 显示 `kAGDCPortCapability: 103101f`、`FEC disabled`、`dscMaxBpp 30 maxBandwidth 64460 Mbps`；S0ix 唤醒命中 `link is good` → `Device addr 1.0 is same`，**240 Hz 与零黑闪兼得**。
+2. **池化 GTT v2.5 + `WS VRAM Fast-Path cap=180 MB`（A3.19 / A3.20 / A3.22，`[已验证]`）**：
+   - 合并上游 `Yangcheng811/raphael-610m-gfx` `v1.2.1`（`7707f18c`）：在 macOS 26.7.3 (`25G342`) `SystemKernelExtensions.kc` 核实 `IOAccelMemory::pruneOrphanedMappings`（`numMaps=+0x5a, maps=+0x50`）与 `IOAccelSysMemory::flushProcessorCacheForOut`（`md=+0xd0`），启用同步 CPU `bzero` + 刷缓存 + 清理孤立映射（`rmbgttcpuzero=1 rmbgttgpuzero=0 rmbgttprunemaps=2`），消除 `SDMA0_PAGE` 队头阻塞。
+   - 叠加本机 `WS VRAM Fast-Path`（`cap=180 MB`）保留 WindowServer 合成热表面在 VRAM。实机运行统计：`routed=21,265/19,876 MB`, `pool(hit=17,986 miss=3,279)`, `cpuZero=17,991(fail=0)`, `pruned=17,991`, `gpuZero=0`, `WS VRAM kept=4,155`, `vram live=179.7 MB / peak=199.8 MB`, `allocFail=0`, `gartUsedBytes` 降约 **75%**（`2.08 GB → 477 MB`）。
+3. **仅作用于 `WindowServer` 的 `AMD610MShim` v1.2（A3.20，`[已验证]`）**：
+   - `probe.cpp` 在 `copyProperty("MetalPluginName")` 仅对 `proc_selfname == "WindowServer"` 返回 `AMD610MShim`，不改写 `os.dmgs1` 也不触发 WebKit 沙盒拒绝（`Sandbox Deny: 0`）。
+   - 发现 2-CU 610M 在 macOS 26 台前调度中核心瓶颈已从同步墙转移为每帧 60–100 个大画布 `MTLRenderCommandEncoder` 导致单帧 GPU 渲染 `25–50 ms`（`2-CU` 像素填充物理上限）。
+4. **核显 610M 无线随航 59 fps（`sidecar-igpu.sh`，`[已验证]`）**：
+   - `cpu420` 模式在 `2732×2048` BGRA 表面 `IOSurfaceLock` 平均阻塞 `34–44 ms`（`st0=2..3 fps`）；切 `native420` 避开锁帧后，配合 `/Users/Shared/rmb-qcshim-waitsched` 消除异步下半屏绿屏，配 `x264 + VBV=16000` 实测 `st0=59 fps`, `lock_avg=0.00 ms`, `csc_avg=0.00 ms`, `Enc_time=12.9–15.4 ms`, `gap_avg=17.0 ms`；守护脚本按 `-nvoff` 自动切换 `SidecarFix-Xe` / `SidecarFix-NV`。

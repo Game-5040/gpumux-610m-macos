@@ -15,7 +15,7 @@
 //        AMDRadeonX6000_AMDAccelSysMemory in the 6 GB GART pool BEFORE allocPhysical/eviction ever runs,
 //        with zero os_log FAULT spam and keeping 512 MB VRAM reserved for pinned scanout buffers.
 //
-//  Controls (runtime writable via sysctl, or boot-arg `rmbgttspill=0..5`):
+//  Controls (runtime writable via sysctl, or boot-arg `rmbgttspill=0..7`):
 //    debug.rmb_gtt_spill:
 //      0 = OFF (default at boot unless rmbgttspill=<N> is set)
 //      1 = spill 0x40_fb1 (stdTex) when liveVRAM >= thresh_mb
@@ -23,17 +23,24 @@
 //      3 = spill all 0x40_fb1 unconditionally + 0xC0_fb1 when liveVRAM >= thresh_mb
 //      4 = spill all 0x40_fb1 + all 0xC0_fb1 unconditionally (pure WDDM-style GTT; 512 MB VRAM for scanout)
 //      5 = spill all 0xC0_fb1 unconditionally (prevents lazy Stage Manager VRAM blowout) + 0x40_fb1 @ thresh_mb
+//      6 = A3.16 safe large-window C0: spill 0xC0_fb1 >= c0_min_mb (excluding icon/Dock/capture procs)
+//          unconditionally + 0x40_fb1 >= min_kb @ thresh_mb (keeps all <8MB icons in VRAM, zero icon mix-up)
+//      7 = A3.16 conservative large-window C0: same filter as mode 6, only when liveVRAM >= thresh_mb
 //    debug.rmb_gtt_thresh_mb: live VRAM watermark in MB (default 160, range 0..448)
-//    debug.rmb_gtt_min_kb:    minimum resource size in KB to spill (default 64, keeps tiny buffers in VRAM)
+//    debug.rmb_gtt_min_kb:    minimum 0x40 resource size in KB to spill (default 64)
+//    debug.rmb_gtt_c0_min_mb: minimum 0xC0 resource size in MB for modes 6/7 (default 8, range 0..128)
 //
 //  Opt-out: `-rmbnovramprof`.
+//  Optional zero-os.dmgs1 128-pass Metal shim: `rmbqcshim=1` (opt-out `-rmbnoqcshim`).
 //
 
 #include "rmb.hpp"
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
+#include <IOKit/IOService.h>
 #include <libkern/sysctl.h>
 #include <sys/sysctl.h>
+#include <sys/proc.h>
 #include <string.h>
 
 extern "C" boolean_t PE_parse_boot_argn(const char *arg_string, void *arg_ptr, int max_arg);
@@ -96,13 +103,32 @@ uint64_t gFallbackCalls, gFallbackOk, gFallbackBytes;
 uint32_t gOtherTypes[8];
 uint32_t gOtherTypeCnt;
 
-// Phase A2/A3.2 GTT spill controls & telemetry
-int gGttSpillMode = 0;      // 0=off, 1=0x40@thresh, 2=0x40+0xC0@thresh, 3=0x40all+0xC0@thresh, 4=all, 5=0xC0all+0x40@thresh
+// Phase A2/A3.2/A3.16 GTT spill controls & telemetry
+int gGttSpillMode = 0;      // 0=off, 1..5=legacy, 6=large-C0(>=c0_min_mb,non-icon)+0x40@thresh, 7=both@thresh
 int gGttThreshMb = 160;     // live VRAM watermark (MB)
-int gGttMinKb = 64;         // minimum resource size (KB) to spill
+int gGttMinKb = 64;         // minimum 0x40 resource size (KB) to spill
+int gGttC0MinMb = 8;        // minimum 0xC0 resource size (MB) for safe modes 6/7 (keeps all icons in VRAM)
+bool gQcShimWanted = false; // enabled by boot-arg `rmbqcshim=1` (opt-out `-rmbnoqcshim`)
+bool gQcShimApplied = false;
+uint32_t gQcShimWsHits = 0;
+bool gVramProfReady = false;
 uint64_t gAllocMemSeen40, gAllocMemSeenC0;
 uint64_t gSpillOk40, gSpillBytes40, gSpillOkC0, gSpillBytesC0, gSpillFail;
-uint64_t gSkipC0Flag, gSkipC0Map, gSkipC0Vid, gSkipC0Sz;
+uint64_t gSkipC0Flag, gSkipC0Map, gSkipC0Vid, gSkipC0Sz, gSkipC0Proc;
+
+inline bool isIconOrCaptureProc() {
+	char name[32] {};
+	proc_selfname(name, sizeof(name));
+	if (!name[0])
+		return false;
+	return !strncmp(name, "iconservices", 12) ||
+	       !strcmp(name, "Dock") ||
+	       !strncmp(name, "Spotlight", 9) ||
+	       !strncmp(name, "screencapture", 13) ||
+	       !strncmp(name, "CoreServicesUIAg", 16) ||
+	       !strncmp(name, "QuickLook", 9) ||
+	       !strncmp(name, "QLThumbnail", 11);
+}
 
 // Phase A3 Metal working-set budget reporting (`rmbworkingset=<MB>`, default 0 = stock 512 MB).
 // Updates ONLY IOAccelConfig+0x20 (accel+0xca8) and totalTextureMemory() used by IOAccelDevice2::get_config;
@@ -110,7 +136,8 @@ uint64_t gSkipC0Flag, gSkipC0Map, gSkipC0Vid, gSkipC0Sz;
 int gWorkingSetMb = 0;      // 0 = stock (512 MB), 512..8192 = reported working set in MB
 uint8_t *gAmdAccelObj;
 uint64_t gOrigConfigVram;
-mach_vm_address_t orgPopulateAccelConfig, orgTotalTextureMemory;
+mach_vm_address_t orgPopulateAccelConfig, orgTotalTextureMemory, orgSetDriverBundleNames;
+mach_vm_address_t orgCopyPropertyCStr, orgCopyPropertySym;
 
 int sysctlWorkingSet SYSCTL_HANDLER_ARGS {
 	int val = __atomic_load_n(&gWorkingSetMb, __ATOMIC_RELAXED);
@@ -130,11 +157,13 @@ int sysctlWorkingSet SYSCTL_HANDLER_ARGS {
 }
 
 SYSCTL_INT(_debug, OID_AUTO, rmb_gtt_spill, CTLFLAG_RW | CTLFLAG_KERN, &gGttSpillMode, 0,
-           "RembrandtGfx 6GB GART spill mode: 0=off, 1=0x40@thresh, 2=both@thresh, 3=0x40all+0xC0@thresh, 4=all, 5=0xC0all+0x40@thresh");
+           "RembrandtGfx 6GB GART spill mode: 0=off, 1=0x40@thresh, 2..5=legacy, 6=large-C0+0x40@thresh, 7=large-C0@thresh");
 SYSCTL_INT(_debug, OID_AUTO, rmb_gtt_thresh_mb, CTLFLAG_RW | CTLFLAG_KERN, &gGttThreshMb, 0,
            "RembrandtGfx GTT spill live VRAM threshold in MB (default 160)");
-SYSCTL_INT(_debug, OID_AUTO, rmb_gtt_min_kb, CTLFLAG_RW | CTLFLAG_KERN, &gGttMinKb, 0,
-           "RembrandtGfx GTT spill minimum resource size in KB (default 64)");
+SYSCTL_INT(_debug, OID_AUTO, rmb_spill_min_kb, CTLFLAG_RW | CTLFLAG_KERN, &gGttMinKb, 0,
+           "RembrandtGfx legacy fallback spill minimum 0x40 resource size in KB (default 64)");
+SYSCTL_INT(_debug, OID_AUTO, rmb_gtt_c0_min_mb, CTLFLAG_RW | CTLFLAG_KERN, &gGttC0MinMb, 0,
+           "RembrandtGfx GTT spill minimum 0xC0 resource size in MB for modes 6/7 (default 8)");
 SYSCTL_PROC(_debug, OID_AUTO, rmb_workingset_mb, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_KERN,
             nullptr, 0, sysctlWorkingSet, "I", "RembrandtGfx Metal working-set budget in MB (0=stock 512, 512..8192)");
 
@@ -341,12 +370,37 @@ bool wrapAccelResAllocMemory(void *res, void *shared) {
 	}
 
 	uint64_t sz = *reinterpret_cast<const uint64_t *>(r + 0xc8);
-	int minKb = __atomic_load_n(&gGttMinKb, __ATOMIC_RELAXED);
-	if (minKb < 0) minKb = 0;
-	uint64_t minBytes = static_cast<uint64_t>(minKb) * 1024ULL;
-	if (sz < minBytes || sz > 512ULL * 1024 * 1024) {
+	if (sz > 512ULL * 1024 * 1024) {
 		if (type == 0xC0) __atomic_add_fetch(&gSkipC0Sz, 1, __ATOMIC_RELAXED);
 		return ok;
+	}
+	if (type == 0x40) {
+		int minKb = __atomic_load_n(&gGttMinKb, __ATOMIC_RELAXED);
+		if (minKb < 0) minKb = 0;
+		if (sz < static_cast<uint64_t>(minKb) * 1024ULL)
+			return ok;
+	} else {
+		// type == 0xC0
+		if (mode == 6 || mode == 7) {
+			int c0MinMb = __atomic_load_n(&gGttC0MinMb, __ATOMIC_RELAXED);
+			if (c0MinMb < 0) c0MinMb = 0;
+			if (c0MinMb > 128) c0MinMb = 128;
+			if (sz < static_cast<uint64_t>(c0MinMb) * 1024ULL * 1024ULL) {
+				__atomic_add_fetch(&gSkipC0Sz, 1, __ATOMIC_RELAXED);
+				return ok;
+			}
+			if (isIconOrCaptureProc()) {
+				__atomic_add_fetch(&gSkipC0Proc, 1, __ATOMIC_RELAXED);
+				return ok;
+			}
+		} else {
+			int minKb = __atomic_load_n(&gGttMinKb, __ATOMIC_RELAXED);
+			if (minKb < 0) minKb = 0;
+			if (sz < static_cast<uint64_t>(minKb) * 1024ULL) {
+				__atomic_add_fetch(&gSkipC0Sz, 1, __ATOMIC_RELAXED);
+				return ok;
+			}
+		}
 	}
 
 	int threshMb = __atomic_load_n(&gGttThreshMb, __ATOMIC_RELAXED);
@@ -357,9 +411,11 @@ bool wrapAccelResAllocMemory(void *res, void *shared) {
 
 	bool shouldSpill = false;
 	if (type == 0x40) {
-		shouldSpill = (mode == 3 || mode == 4) || ((mode == 1 || mode == 2 || mode == 5) && overThresh);
+		shouldSpill = (mode == 3 || mode == 4) ||
+		              ((mode == 1 || mode == 2 || mode == 5 || mode == 6 || mode == 7) && overThresh);
 	} else if (type == 0xC0) {
-		shouldSpill = (mode == 4 || mode == 5) || ((mode == 2 || mode == 3) && overThresh);
+		shouldSpill = (mode == 4 || mode == 5 || mode == 6) ||
+		              ((mode == 2 || mode == 3 || mode == 7) && overThresh);
 	}
 	if (!shouldSpill)
 		return ok;
@@ -387,7 +443,7 @@ void wrapPopulateAccelConfig(void *accel, void *cfg) {
 	auto a = reinterpret_cast<uint8_t *>(accel);
 	auto c = reinterpret_cast<uint8_t *>(cfg);
 	if (c == a + 0xc88) {
-		gAmdAccelObj = a;
+		__atomic_store_n(&gAmdAccelObj, a, __ATOMIC_RELEASE);
 		gOrigConfigVram = *reinterpret_cast<uint64_t *>(c + 0x20);
 	}
 	int wsMb = __atomic_load_n(&gWorkingSetMb, __ATOMIC_RELAXED);
@@ -397,6 +453,54 @@ void wrapPopulateAccelConfig(void *accel, void *cfg) {
 		LOG("workingset: populateAccelConfig cfg+0x20 %llu MB -> %d MB",
 		    gOrigConfigVram / (1024ULL * 1024ULL), wsMb);
 	}
+}
+
+void wrapSetDriverBundleNames(void *accel) {
+	reinterpret_cast<void (*)(void *)>(orgSetDriverBundleNames)(accel);
+	if (accel)
+		__atomic_store_n(&gAmdAccelObj, reinterpret_cast<uint8_t *>(accel), __ATOMIC_RELEASE);
+}
+
+// A3.20: Serve AMD610MShim ONLY to WindowServer via IORegistryEntry::copyProperty, keeping the
+// registry table stock (AMDRadeonX6000MTLDriver) so sandboxed processes like com.apple.WebKit.GPU
+// and nsattributedstringagent never hit Seatbelt file-map-executable violations on /Library/GPUBundles.
+inline OSObject *maybeShimProperty(const IORegistryEntry *self, const char *key) {
+	if (__builtin_expect(!key || !gQcShimWanted, 1))
+		return nullptr;
+	uint8_t *amd = __atomic_load_n(&gAmdAccelObj, __ATOMIC_ACQUIRE);
+	if (__builtin_expect(!amd || reinterpret_cast<const void *>(self) != amd, 1))
+		return nullptr;
+	if (__builtin_expect(key[0] != 'M', 1))
+		return nullptr;
+	bool isName = !strcmp(key, "MetalPluginName");
+	bool isClass = !isName && !strcmp(key, "MetalPluginClassName");
+	if (!isName && !isClass)
+		return nullptr;
+	char pname[20] {};
+	proc_selfname(pname, sizeof(pname));
+	if (strncmp(pname, "WindowServer", 12) != 0)
+		return nullptr;
+	OSString *s = OSString::withCString(
+	    isName ? "../../../Library/GPUBundles/AMD610MShim" : "AMD610MShimDevice");
+	if (s) {
+		auto n = __atomic_add_fetch(&gQcShimWsHits, 1, __ATOMIC_RELAXED);
+		if (n <= 4)
+			LOG("qcshim: per-proc %s -> %s (WindowServer #%u)", key, s->getCStringNoCopy(), n);
+	}
+	return s;
+}
+
+OSObject *wrapCopyPropertyCStr(const IORegistryEntry *self, const char *key) {
+	if (OSObject *ov = maybeShimProperty(self, key))
+		return ov;
+	return reinterpret_cast<OSObject *(*)(const IORegistryEntry *, const char *)>(orgCopyPropertyCStr)(self, key);
+}
+
+OSObject *wrapCopyPropertySym(const IORegistryEntry *self, const OSSymbol *key) {
+	const char *k = key ? key->getCStringNoCopy() : nullptr;
+	if (OSObject *ov = maybeShimProperty(self, k))
+		return ov;
+	return reinterpret_cast<OSObject *(*)(const IORegistryEntry *, const OSSymbol *)>(orgCopyPropertySym)(self, key);
 }
 
 uint64_t wrapTotalTextureMemory(void *accel) {
@@ -447,10 +551,11 @@ int sysctlVramProf SYSCTL_HANDLER_ARGS {
 	    vt.active ? 1 : 0, vt.enabled ? 1 : 0, vt.reserveMb, vt.totalB / MB, vt.freeB / MB, vt.orphanB / MB,
 	    vt.passes, vt.pressure, vt.pruned, vt.freedB / MB, vt.maxHoldUs));
 	append(snprintf(out + k, sizeof(out) - k,
-	    "gttspill: mode=%d thresh=%dMB min=%dKB seen(40=%llu C0=%llu) spilled(40=%llu/%lluMB C0=%llu/%lluMB) fail=%llu\n",
+	    "gttspill: mode=%d thresh=%dMB min=%dKB c0min=%dMB seen(40=%llu C0=%llu) spilled(40=%llu/%lluMB C0=%llu/%lluMB) fail=%llu\n",
 	    __atomic_load_n(&gGttSpillMode, __ATOMIC_RELAXED),
 	    __atomic_load_n(&gGttThreshMb, __ATOMIC_RELAXED),
 	    __atomic_load_n(&gGttMinKb, __ATOMIC_RELAXED),
+	    __atomic_load_n(&gGttC0MinMb, __ATOMIC_RELAXED),
 	    __atomic_load_n(&gAllocMemSeen40, __ATOMIC_RELAXED),
 	    __atomic_load_n(&gAllocMemSeenC0, __ATOMIC_RELAXED),
 	    __atomic_load_n(&gSpillOk40, __ATOMIC_RELAXED),
@@ -461,13 +566,16 @@ int sysctlVramProf SYSCTL_HANDLER_ARGS {
 	SmuClkSnap sc {};
 	smuClkSnap(sc);
 	append(snprintf(out + k, sizeof(out) - k,
-	    "a3tune:   workingset=%dMB(orig=%lluMB) smuclk(ready=%d smn=%d min=%uMHz cur=%uMHz resp=%u arg=%#x) skipC0(flg=%llu map=%llu vid=%llu sz=%llu)\n",
+	    "a3tune:   workingset=%dMB(orig=%lluMB) qcshim=%d(ws=%u) smuclk(ready=%d smn=%d min=%uMHz cur=%uMHz resp=%u arg=%#x slp=%u/%u) skipC0(flg=%llu map=%llu vid=%llu sz=%llu proc=%llu)\n",
 	    __atomic_load_n(&gWorkingSetMb, __ATOMIC_RELAXED), gOrigConfigVram / MB,
+	    gQcShimApplied ? 1 : 0, __atomic_load_n(&gQcShimWsHits, __ATOMIC_RELAXED),
 	    sc.ready ? 1 : 0, sc.smn ? 1 : 0, sc.minMhz, sc.curMhz, sc.lastResp, sc.lastArg,
+	    sc.sleepDrops, sc.wakeRestores,
 	    __atomic_load_n(&gSkipC0Flag, __ATOMIC_RELAXED),
 	    __atomic_load_n(&gSkipC0Map, __ATOMIC_RELAXED),
 	    __atomic_load_n(&gSkipC0Vid, __ATOMIC_RELAXED),
-	    __atomic_load_n(&gSkipC0Sz, __ATOMIC_RELAXED)));
+	    __atomic_load_n(&gSkipC0Sz, __ATOMIC_RELAXED),
+	    __atomic_load_n(&gSkipC0Proc, __ATOMIC_RELAXED)));
 	append(snprintf(out + k, sizeof(out) - k,
 	    "vram: live=%llu.%uMB peak=%llu.%uMB tracked=%u(ovf=%u miss=%u) allocFail=%llu(%lluMB) alloclow=%u/%u fallback=%llu/%llu(%lluMB)\n",
 	    liveTot / MB, static_cast<unsigned>((liveTot % MB) * 10 / MB),
@@ -522,13 +630,23 @@ void vramProfRoute(KernelPatcher &patcher, size_t index, mach_vm_address_t addre
 	}
 	int argMode = 0;
 	if (PE_parse_boot_argn("rmbgttspill", &argMode, sizeof(argMode))) {
-		if (argMode >= 0 && argMode <= 5)
+		if (argMode >= 0 && argMode <= 7)
 			gGttSpillMode = argMode;
 	}
 	int argThresh = 0;
 	if (PE_parse_boot_argn("rmbgttthresh", &argThresh, sizeof(argThresh))) {
 		if (argThresh >= 0 && argThresh <= 448)
 			gGttThreshMb = argThresh;
+	}
+	int argC0Min = 0;
+	if (PE_parse_boot_argn("rmbgttc0min", &argC0Min, sizeof(argC0Min))) {
+		if (argC0Min >= 0 && argC0Min <= 128)
+			gGttC0MinMb = argC0Min;
+	}
+	int argShim = 0;
+	if (PE_parse_boot_argn("rmbqcshim", &argShim, sizeof(argShim)) && argShim != 0 &&
+	    !checkKernelArgument("-rmbnoqcshim")) {
+		gQcShimWanted = true;
 	}
 	int argWs = 0;
 	if (PE_parse_boot_argn("rmbworkingset", &argWs, sizeof(argWs))) {
@@ -547,6 +665,7 @@ void vramProfRoute(KernelPatcher &patcher, size_t index, mach_vm_address_t addre
 		{"__ZN31AMDRadeonX6000_AMDAccelResource8fallbackEv", wrapFallback, orgFallback},
 		{"__ZN37AMDRadeonX6000_AMDGraphicsAccelerator19populateAccelConfigEP13IOAccelConfig", wrapPopulateAccelConfig, orgPopulateAccelConfig},
 		{"__ZN37AMDRadeonX6000_AMDGraphicsAccelerator18totalTextureMemoryEv", wrapTotalTextureMemory, orgTotalTextureMemory},
+		{"__ZN42AMDRadeonX6000_AMDGFX10GraphicsAccelerator20setDriverBundleNamesEv", wrapSetDriverBundleNames, orgSetDriverBundleNames},
 	};
 	bool ok = true;
 	for (auto &r : reqs) {
@@ -593,11 +712,32 @@ void vramProfRoute(KernelPatcher &patcher, size_t index, mach_vm_address_t addre
 	if (!allocMemOk)
 		ok = false;
 
+	if (gQcShimWanted) {
+		KernelPatcher::RouteRequest cpReqs[] {
+			{"__ZNK15IORegistryEntry12copyPropertyEPKc", wrapCopyPropertyCStr, orgCopyPropertyCStr},
+			{"__ZNK15IORegistryEntry12copyPropertyEPK8OSSymbol", wrapCopyPropertySym, orgCopyPropertySym},
+		};
+		bool cpOk = patcher.routeMultiple(KernelPatcher::KernelID, cpReqs, 2);
+		patcher.clearError();
+		gQcShimApplied = cpOk;
+		LOG("qcshim: per-process copyProperty hook %s (WindowServer-only AMD610MShim)", cpOk ? "OK" : "FAILED");
+	}
+	__atomic_store_n(&gVramProfReady, true, __ATOMIC_RELEASE);
+
 	sysctl_register_oid(&sysctl__debug_rmb_vram_prof);
 	sysctl_register_oid(&sysctl__debug_rmb_gtt_spill);
 	sysctl_register_oid(&sysctl__debug_rmb_gtt_thresh_mb);
-	sysctl_register_oid(&sysctl__debug_rmb_gtt_min_kb);
+	sysctl_register_oid(&sysctl__debug_rmb_spill_min_kb);
+	sysctl_register_oid(&sysctl__debug_rmb_gtt_c0_min_mb);
 	sysctl_register_oid(&sysctl__debug_rmb_workingset_mb);
-	LOG("vramprof: %s (gttspill=%d thresh=%dMB min=%dKB workingset=%dMB)", ok ? "installed" : "partial",
-	    gGttSpillMode, gGttThreshMb, gGttMinKb, gWorkingSetMb);
+	LOG("vramprof: %s (gttspill=%d thresh=%dMB min=%dKB c0min=%dMB qcshim=%d workingset=%dMB)", ok ? "installed" : "partial",
+	    gGttSpillMode, gGttThreshMb, gGttMinKb, gGttC0MinMb, gQcShimApplied ? 1 : 0, gWorkingSetMb);
+}
+
+bool vramProfActive() {
+	return __atomic_load_n(&gVramProfReady, __ATOMIC_ACQUIRE);
+}
+
+uint64_t vramProfLiveBytes() {
+	return __atomic_load_n(&gLiveTotal, __ATOMIC_RELAXED);
 }

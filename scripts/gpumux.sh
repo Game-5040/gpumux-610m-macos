@@ -19,6 +19,7 @@ SNAP_DIR="${ROOT}/tools/amd-igpu/nvram-snaps"
 EDID_DEST="/Library/Displays/Contents/Resources/Overrides/DisplayVendorID-9e5/DisplayProductID-cd1"
 EDID_ORIG="${ROOT}/tools/amd-igpu/backups/DisplayProductID-cd1.orig"
 EDID_120="${ROOT}/tools/amd-igpu/DisplayProductID-cd1-120hz"
+EDID_240="${ROOT}/tools/amd-igpu/DisplayProductID-cd1-240hz"
 
 KEY_PBS="A339D746-F678-49B3-9FC7-54CE0F9DF226:AMD_PBS_SETUP"
 KEY_SETUP="EC87D643-EBA4-4BB5-A1E5-3F3E36B20DA9:Setup"
@@ -311,7 +312,7 @@ apply_efi_profile() {
   COPYFILE_DISABLE=1 cp -RX "${KEXT_ORIG}" "${oc}/Kexts/ECFanPMIO.kext"
   find "${oc}/Kexts/ECFanPMIO.kext" -name '._*' -delete 2>/dev/null || true
 
-  # 3. Hybrid / iGPU 模式下确保最新 A3.16 RembrandtGfx.kext + SSDT-PNLF.aml 在位
+  # 3. Hybrid / iGPU 模式下确保最新 A3.17 RembrandtGfx.kext + SSDT-PNLF.aml 在位
   if [ "${target}" = "hybrid" ] || [ "${target}" = "igpu" ]; then
     [ -f "${RMB_KEXT}/Contents/MacOS/RembrandtGfx" ] || die "缺少 ${RMB_KEXT}"
     [ -f "${PNLF_SRC}" ] || die "缺少 ${PNLF_SRC}"
@@ -337,6 +338,8 @@ pl = plistlib.load(open(cfg_path, "rb"))
 IGPU_PATH = "PciRoot(0x0)/Pci(0x8,0x1)/Pci(0x0,0x0)"
 DGPU_PATH = "PciRoot(0x0)/Pci(0x1,0x1)/Pci(0x0,0x0)"
 DGPU_HIDE_KEYS = ("AAPL,iokit-ignore-ndrv", "class-code", "IOName", "name")
+DGPU_AUDIO_PATH = "PciRoot(0x0)/Pci(0x1,0x1)/Pci(0x0,0x1)"
+DGPU_AUDIO_HIDE_KEYS = ("class-code", "IOName", "name", "external-audio")
 SURGICAL_TAG = "Surgical | _mtrr_update_action / _pat_init | Fix PAT PA6=WB (keep PA2/3/7 UC) | 15.0+"
 USE_IGPU = target in ("hybrid", "igpu")
 
@@ -435,12 +438,25 @@ if target == "igpu":
     dgpu_dp["class-code"] = bytes.fromhex("ffffffff")
     dgpu_dp["IOName"] = "#display"
     dgpu_dp["name"] = b"#display\x00"
+    # 同步隐藏同桥 01:00.1 (NHDA@1, NVIDIA HDMI Audio)：
+    # PEGP@0 隐去 class-code 后，若 01:00.1 仍留 040300，Lilu DeviceInfo 会误把它当成主板内置声卡
+    # (audioBuiltinAnalog) 并被 AppleALC 改名成 HDEF，直接抢走真正板载 ALC245 (GP17/AZAL@0,6) 导致外放消失！
+    dgpu_aud_dp = dp_add.setdefault(DGPU_AUDIO_PATH, {})
+    dgpu_aud_dp["class-code"] = bytes.fromhex("ffffffff")
+    dgpu_aud_dp["IOName"] = "#audio"
+    dgpu_aud_dp["name"] = b"#audio\x00"
+    dgpu_aud_dp["external-audio"] = bytes.fromhex("01000000")
 else:
     if DGPU_PATH in dp_add:
         for k in DGPU_HIDE_KEYS:
             dp_add[DGPU_PATH].pop(k, None)
         if not dp_add[DGPU_PATH]:
             dp_add.pop(DGPU_PATH, None)
+    if DGPU_AUDIO_PATH in dp_add:
+        for k in DGPU_AUDIO_HIDE_KEYS:
+            dp_add[DGPU_AUDIO_PATH].pop(k, None)
+        if not dp_add[DGPU_AUDIO_PATH]:
+            dp_add.pop(DGPU_AUDIO_PATH, None)
 
 # (e) Kernel->Patch: Hybrid/iGPU 用 PA6=WB（610M 必须），Discrete 用原厂 Algrey 15.0+
 patches = [p for p in pl["Kernel"].get("Patch", []) if p.get("Comment") != SURGICAL_TAG]
@@ -483,13 +499,14 @@ drop = {
     "-rmbnosleep", "-rmbnodispsleep", "-rmbnolinkwatch",
     "-rmbnopresdiag", "-rmbnodmubpoll", "-rmbnodisklog",
     "-rmballowgfxoff", "-rmbnos3mode2", "-rmbnos3psp",
-    "-rmbskipwakefinish", "-rmbhwpoweroff", "-rmbnoqcasync",
+    "-rmbskipwakefinish", "-rmbhwpoweroff", "-rmbnoqcasync", "-rmbnoqcshim", "-rmbgttoverflow",
     "-rmbnovtrim", "-rmbwakeprobe", "-rmbs0ixtrace",
+    "-rmbkeepdsc", "-rmbkeepfec", "-rmbno240",
 }
 args = [
     a for a in args
     if a not in drop and not a.startswith((
-        "rmbgttspill=", "rmbgttthresh=", "rmbworkingset=", "rmbgfxclk=", "rmbiosurfzc=",
+        "rmbgttoverflow=", "rmbgttspill=", "rmbgttthresh=", "rmbgttc0min=", "rmbqcshim=", "rmbworkingset=", "rmbgfxclk=", "rmbiosurfzc=",
         "iognotifyto=", "msgbuf=",
     ))
 ]
@@ -497,6 +514,8 @@ nv_common = [
     "nvfb=1", "nvaccel=1", "nvfbheads=4", "-nvkmsnosmooth",
     "nvfbhidpi=1", "nvfbhdr=1", "nvfbdsr=1", "-nvrmkeepbar1",
 ]
+import os as _os
+has_qcshim = _os.path.isfile("/Library/GPUBundles/AMD610MShim.bundle/Contents/MacOS/AMD610MShim")
 rmb_common = [
     "-lilubetaall",
     "-rmbnousb4sleep", "-rmbnohalt", "-rmbnomode2",
@@ -504,8 +523,10 @@ rmb_common = [
     "-rmbnolinkwatch", "-rmbnopresdiag",
     "-rmbnodisklog",
     "-rmbnoqcasync",  # 避免 cs_validate_page 原地改 QuartzCore 污染 os.dmgs1 16KB 块导致 Safari SIGBUS
-    "rmbgfxclk=1800", "rmbgttspill=1", "rmbgttthresh=200",
-]
+    "-rmbkeepdsc",    # A3.21: 仅清 FEC(0x400) 保留 DSC(0x1000) -> 240Hz eDP DSC + A3.15 零黑闪唤醒共存
+    "rmbgfxclk=1800",
+    "rmbgttoverflow=3", "rmbgttspill=0", "rmbworkingset=2048",
+] + (["rmbqcshim=1"] if has_qcshim else [])
 if target == "hybrid":
     add = nv_common + ["nvfbhotplugpoll=3", "nmxaudio=0"] + rmb_common
 elif target == "igpu":
@@ -536,13 +557,18 @@ PY
     rm -f "${oc}/gpumux.req"
   fi
 
-  # 6. 屏幕 Override 同步（Discrete 240Hz 原版 <-> Hybrid/iGPU 120Hz 安全 EDID）
+  # 6. 屏幕 Override 同步（Discrete 240Hz 原版 <-> Hybrid/iGPU 240Hz eDP DSC EDID）
   if [ "${target}" = "discrete" ] && [ -f "${EDID_ORIG}" ]; then
     cp -f "${EDID_ORIG}" "${EDID_DEST}"
     chmod 644 "${EDID_DEST}"
-  elif { [ "${target}" = "hybrid" ] || [ "${target}" = "igpu" ]; } && [ -f "${EDID_120}" ]; then
-    cp -f "${EDID_120}" "${EDID_DEST}"
-    chmod 644 "${EDID_DEST}"
+  elif [ "${target}" = "hybrid" ] || [ "${target}" = "igpu" ]; then
+    if [ -f "${EDID_240}" ]; then
+      cp -f "${EDID_240}" "${EDID_DEST}"
+      chmod 644 "${EDID_DEST}"
+    elif [ -f "${EDID_120}" ]; then
+      cp -f "${EDID_120}" "${EDID_DEST}"
+      chmod 644 "${EDID_DEST}"
+    fi
   fi
 
   # 7. 写后强校验
@@ -582,6 +608,9 @@ ba = pl["NVRAM"]["Add"]["7C436110-AB2A-4BBB-A880-FE41995C9F82"].get("boot-args",
 dgpu_path = "PciRoot(0x0)/Pci(0x1,0x1)/Pci(0x0,0x0)"
 dgpu_hide_keys = ("AAPL,iokit-ignore-ndrv", "class-code", "IOName", "name")
 dgpu_dp = dp.get(dgpu_path, {})
+dgpu_aud_path = "PciRoot(0x0)/Pci(0x1,0x1)/Pci(0x0,0x1)"
+dgpu_aud_hide_keys = ("class-code", "IOName", "name", "external-audio")
+dgpu_aud_dp = dp.get(dgpu_aud_path, {})
 if target == "igpu":
     assert len(rmb) == 1 and len(weg) == 0 and len(gtp) == 0 and len(pnlf) == 1 and len(doff) == 0
     assert "-nvoff" in ba and "iognotifyto=10" in ba and "nvfb=1" not in ba and "nvaccel=1" not in ba and "nvrmacpibl=1" not in ba
@@ -590,19 +619,24 @@ if target == "igpu":
     assert dgpu_dp.get("AAPL,iokit-ignore-ndrv") == bytes.fromhex("01000000")
     assert dgpu_dp.get("class-code") == bytes.fromhex("ffffffff")
     assert dgpu_dp.get("IOName") == "#display" and dgpu_dp.get("name") == b"#display\x00"
-    assert "rmbgttspill=1" in ba and "rmbgttthresh=200" in ba
+    assert dgpu_aud_dp.get("class-code") == bytes.fromhex("ffffffff")
+    assert dgpu_aud_dp.get("IOName") == "#audio" and dgpu_aud_dp.get("name") == b"#audio\x00"
+    assert dgpu_aud_dp.get("external-audio") == bytes.fromhex("01000000")
+    assert "rmbgttoverflow=3" in ba and "rmbgttspill=0" in ba and "-rmbkeepdsc" in ba
 elif target == "hybrid":
     assert len(rmb) == 1 and len(weg) == 0 and len(gtp) == 1 and len(pnlf) == 1 and len(doff) == 0
     assert "-nvoff" not in ba and "nvfb=1" in ba and "nvaccel=1" in ba and "nmxaudio=0" in ba
     assert "-rmbnos3mode2" in ba and "-rmbnos3psp" in ba and "-rmbnodisklog" in ba and "-rmbnoqcasync" in ba and "-rmballowgfxoff" not in ba
     assert "PciRoot(0x0)/Pci(0x8,0x1)/Pci(0x0,0x0)" in dp
     assert not any(k in dgpu_dp for k in dgpu_hide_keys), "Hybrid 模式残留 PEGP@0 隐藏属性"
-    assert "rmbgttspill=1" in ba and "rmbgttthresh=200" in ba and "nvrmacpibl=1" not in ba
+    assert not any(k in dgpu_aud_dp for k in dgpu_aud_hide_keys), "Hybrid 模式残留 NHDA@1 隐藏属性"
+    assert "rmbgttoverflow=3" in ba and "rmbgttspill=0" in ba and "-rmbkeepdsc" in ba and "nvrmacpibl=1" not in ba
 else:
     assert len(rmb) == 0 and len(weg) == 1 and len(gtp) == 1 and len(pnlf) == 0 and len(doff) == 0
     assert "-nvoff" not in ba and "nvfb=1" in ba and "nvaccel=1" in ba and "nmxaudio=0" not in ba
     assert "PciRoot(0x0)/Pci(0x8,0x1)/Pci(0x0,0x0)" not in dp
     assert not any(k in dgpu_dp for k in dgpu_hide_keys), "Discrete 模式残留 PEGP@0 隐藏属性"
+    assert not any(k in dgpu_aud_dp for k in dgpu_aud_hide_keys), "Discrete 模式残留 NHDA@1 隐藏属性"
     assert not any(a.startswith(("-rmb", "rmb", "iognotifyto=")) for a in ba), "Discrete 模式残留 rmb/iog 参数"
     assert "nvrmacpibl=1" in ba and "-lilubetaall" not in ba
 PY
