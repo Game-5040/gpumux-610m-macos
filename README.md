@@ -35,7 +35,7 @@
 
 ---
 
-### 2. AMD Radeon 610M（512 MB UMA）深度调优补丁（**A3.22**，基于 `Yangcheng811/raphael-610m-gfx` + 合并上游 `v1.2.1` GTT v2.5）
+### 2. AMD Radeon 610M（512 MB UMA）深度调优补丁（**A3.23**，基于 `Yangcheng811/raphael-610m-gfx` + 合并上游 `v1.2.1` GTT v2.5）
 
 针对 Fire Range (`1002:13C0`) / Raphael (`1002:164e`) 2-CU 核显在 512 MB 固定 UMA 下的核心瓶颈逐项击破：
 
@@ -44,7 +44,7 @@
 | **Fire Range `1002:13C0` 支持** | `kern_start.cpp` | Ryzen 9 9955HX 核显原生识别并伪装 `0x73ff` |
 | **池化 GTT 溢流 v2.5 + `WS VRAM Fast-Path`（A3.19 → A3.22）** | `probe.cpp`（合并上游 `v1.2.1` `7707f18c`） | `rmbgttoverflow=3 rmbworkingset=2048`：同步 CPU `bzero` + `flushProcessorCacheForOut` + `pruneOrphanedMappings`（`cpuZero=pruned=17,991, fail=0, allocFail=0`），`gartUsedBytes` 降 **~75%**（`2.08 GB → 477 MB`）；叠加 `WS VRAM Fast-Path cap=180 MB` 将 WindowServer 热表面留存在 VRAM（`live=179.7 MB / peak=199.8 MB, kept=4,155`） |
 | **无损 128-Pass 异步提交：`AMD610MShim` v1.2 + `rmbqcshim=1`（A3.20）** | `probe.cpp` + `shim/AMD610MShim.m` | 取代直接改写 `os.dmgs1` 封存卷的 `qcSyncPat`（默认保留 `-rmbnoqcasync` 零 Safari `SIGBUS`）；在 `copyProperty("MetalPluginName")` 仅对 `WindowServer` 进程返回 `/Library/GPUBundles/AMD610MShim`，其余进程（含 `WebKit.GPU`）100% 走原生 `AMDRadeonX6000MTLDriver`（**Sandbox Deny = 0**）；通过 `/Users/Shared/rmb-qcshim-waitsched` 保持 `waitUntilScheduled` 兼容 `CGDisplayStream` / Sidecar |
-| **核显 240 Hz eDP DSC + 醒后零黑闪兼得（A3.21）** | `display.cpp` + `display/DisplayProductID-cd1-240hz` + `scripts/enable-240hz.sh` | 反汇编 `displaypolicyd` 证实 `shouldEnableDSC` 仅查 bit 12（`0x1000`）而 `shouldEnableFEC` 仅查 bit 10（`0x0400`）；新增 `-rmbkeepdsc` 仅清 `0x0400` 保留 `0x1000`（`kAGDCPortCapability: 103101f`, `FEC disabled`, `dscMaxBpp 30`），叠加 3 处 `edp-dsc` 补丁与 `voteDispClk` 1200 MHz，实测 `1440×900 (2880×1800) @ 240.00 Hz`（`CVDisplayLink 240.12 Hz`），S0ix 唤醒命中 `link is good` 零 550 ms 黑闪 |
+| **核显 240 Hz eDP DSC + 醒后零黑闪 & 醒后 `1200 MHz` `dispclk` 保活（A3.21 / A3.23）** | `display.cpp` + `dmub.cpp` + `firmware.cpp` + `display/DisplayProductID-cd1-240hz` + `scripts/enable-240hz.sh` | 反汇编 `displaypolicyd` 证实 `shouldEnableDSC` 仅查 bit 12（`0x1000`）而 `shouldEnableFEC` 仅查 bit 10（`0x0400`）；`-rmbkeepdsc` 仅清 `0x0400` 保留 `0x1000`（`1440×900 @ 240.00 Hz`, `CVDisplayLink 240.12 Hz`, 零 550 ms 黑闪）；**A3.23** 根治 240 Hz（`1175.04 MHz`）S0ix 唤醒后 `dmub.cpp` 将 `DISPCLK/DPPCLK` 腰斩回 `600 MHz` 且 `voteDispClk` 静态缓存命中跳过恢复导致的 ~50 s 花屏与 `DisplayPipe0 (stamp 40)` 超时卡死：给 `vbiosSmcSend` 加 `IOLock`，唤醒释放 DMCUB 时直接按活跃流 `dispClkWantedMhz()` 投票（`1187 → 1200 MHz`）并在 `HasPoweredOn` 幂等兜底，新增 `debug.rmb_vram_prof` 零开销 `dispclk:` 实时遥测（`grant=1200/1200MHz, dmubRel=2, wake=1, allocFail=0`；逃生口 `-rmbnodispclkwake`） |
 | **SMU 13.0.5 锁底频 + 睡眠 400 MHz 降频（A3.17）** | `smu.cpp` (`rmbgfxclk=1800`) | 唤醒态稳在 `1800–2200 MHz`（4 层合成 `5.25 ms`、13-tap 模糊 `8.16 ms`）；入睡自动降底频至 `400 MHz`（`smuclk slp=1/1`），醒后自动拉回 `1800 MHz` |
 | **外科手术式 PAT `PA6=WB` 补丁**（保留 `PA2/3/7=UC`） | `gpumux.sh` (`Kernel->Patch`) | 裸带宽实测 VRAM `28.2 GB/s`、GART `26.8 GB/s`，同时不破坏 NullMoth `NVRM` BAR0/BAR1 MMIO |
 | **610M 连续 S0ix 睡眠 + 真关背光（A3.12 / A3.16）** | `firmware.cpp` + `display.cpp` + `SleepHalt v2.12.1` | 跳过 S0ix 态破坏性 PSP/TTL/HW 销毁与 DMCUB 复位竞态，息屏/入睡清零 `BL_PWM_CNTL` 占空比并仅清 `PANEL_BLON`（`0x30011 → 0x30010`，保留 bit 4 VDD），连续 S1/S2/S3+ 秒醒零黑闪 |
@@ -76,8 +76,8 @@ gpumux-610m-macos/
 │   ├── build.sh
 │   └── install.sh
 ├── patches/
-│   ├── raphael-610m-gfx/              # 基于 Yangcheng811/raphael-610m-gfx@v1.0.0 (4d5c2c3) 的 A3.22 补丁（已合并上游 v1.2.1 GTT v2.5）
-│   │   ├── rembrandtgfx-a322-fire-range.patch
+│   ├── raphael-610m-gfx/              # 基于 Yangcheng811/raphael-610m-gfx@v1.0.0 (4d5c2c3) 的 A3.23 补丁（已合并上游 v1.2.1 GTT v2.5）
+│   │   ├── rembrandtgfx-a323-fire-range.patch
 │   │   ├── vtrim.cpp
 │   │   └── vramprof.cpp
 │   └── sleephalt/                     # 基于 Game-5040/s0ix-sleep-macos 的运行期断独显与核显睡眠补丁
@@ -104,13 +104,13 @@ bash uefi/build.sh
 
 > **重要**：`Setup+0x0dd` 与 `AMD_PBS_SETUP+0x002` 是 **HP OMEN 16-ap1xxx（8F06，BIOS F.03）** 的实测偏移。**其他机型 / BIOS 版本切勿直接套用**，请先用 `gpumux.sh snap hybrid` / `snap discrete` / `diff` 抓出本机精确字节偏移后再改源码重编！
 
-### 2. 应用 `RembrandtGfx` A3.22 补丁并编译
+### 2. 应用 `RembrandtGfx` A3.23 补丁并编译
 
 ```bash
 git clone https://github.com/Yangcheng811/raphael-610m-gfx.git
 cd raphael-610m-gfx
 git checkout v1.0.0
-git apply /path/to/gpumux-610m-macos/patches/raphael-610m-gfx/rembrandtgfx-a322-fire-range.patch
+git apply /path/to/gpumux-610m-macos/patches/raphael-610m-gfx/rembrandtgfx-a323-fire-range.patch
 cp /path/to/gpumux-610m-macos/patches/raphael-610m-gfx/{vtrim.cpp,vramprof.cpp} src/RembrandtGfx/
 # 按上游 README 准备 Lilu、MacKernelSDK 与 fw/*.bin 后执行：
 LILU=/path/to/Lilu/Lilu MKSDK=/path/to/MacKernelSDK ./scripts/build-mac.sh

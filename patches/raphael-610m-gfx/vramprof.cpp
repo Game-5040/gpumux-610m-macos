@@ -576,6 +576,12 @@ int sysctlVramProf SYSCTL_HANDLER_ARGS {
 	    __atomic_load_n(&gSkipC0Vid, __ATOMIC_RELAXED),
 	    __atomic_load_n(&gSkipC0Sz, __ATOMIC_RELAXED),
 	    __atomic_load_n(&gSkipC0Proc, __ATOMIC_RELAXED)));
+	DispClkSnap dc {};
+	dispClkSnap(dc);
+	append(snprintf(out + k, sizeof(out) - k,
+	    "dispclk:  want=%uMHz cur=%uMHz grant=%u/%uMHz resp=%x/%x pix=%ukHz votes=%u dmubRel=%u wake=%u\n",
+	    dc.wantMhz, dc.curMhz, dc.grantDispMhz, dc.grantDppMhz, dc.respDisp, dc.respDpp,
+	    dc.lastPixKhz, dc.votes, dc.dmubRel, dc.wakeReapply));
 	append(snprintf(out + k, sizeof(out) - k,
 	    "vram: live=%llu.%uMB peak=%llu.%uMB tracked=%u(ovf=%u miss=%u) allocFail=%llu(%lluMB) alloclow=%u/%u fallback=%llu/%llu(%lluMB)\n",
 	    liveTot / MB, static_cast<unsigned>((liveTot % MB) * 10 / MB),

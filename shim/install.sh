@@ -100,7 +100,7 @@ cmd_status() {
     local prof
     prof="$(/usr/sbin/sysctl -n debug.rmb_vram_prof 2>/dev/null || true)"
     if [[ -n "${prof}" ]]; then
-        echo "${prof}" | /usr/bin/grep -E '^(gttspill|a3tune|vram|sizes|  0xC0_fb1)' | /usr/bin/head -n 6
+        echo "${prof}" | /usr/bin/grep -E '^(gttspill|a3tune|dispclk|vram|sizes|  0xC0_fb1)' | /usr/bin/head -n 7
     else
         echo "VRAM Prof   : unavailable (非核显模式)"
     fi
@@ -176,7 +176,7 @@ cmd_install() {
             [[ "$(/sbin/md5 -q "${RMB_KEXT}/Contents/MacOS/RembrandtGfx")" == "$(/sbin/md5 -q "${esp_rmb}/Contents/MacOS/RembrandtGfx")" ]]
             echo "[kext] 已同步 RembrandtGfx.kext -> ESP"
         else
-            echo "[kext] ESP RembrandtGfx.kext 已为最新 A3.22（md5 一致，无需重写）"
+            echo "[kext] ESP RembrandtGfx.kext 已为最新 A3.23（md5 一致，无需重写）"
         fi
     fi
 

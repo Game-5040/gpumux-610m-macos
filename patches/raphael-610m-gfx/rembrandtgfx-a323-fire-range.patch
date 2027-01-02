@@ -62,7 +62,7 @@ index 3eb40a3..1dc6537 100644
  	if (checkKernelArgument("-rmbnodisklog"))
  		return;
 diff --git a/src/RembrandtGfx/display.cpp b/src/RembrandtGfx/display.cpp
-index 7a31fb5..eabe441 100644
+index 7a31fb5..362c8dd 100644
 --- a/src/RembrandtGfx/display.cpp
 +++ b/src/RembrandtGfx/display.cpp
 @@ -397,6 +397,7 @@ constexpr uint32_t DmcubInbox1Wptr = Seg2 + 0x1d6, DmcubInbox1Rptr = Seg2 + 0x1d
@@ -148,7 +148,46 @@ index 7a31fb5..eabe441 100644
  static bool anyOtgOn() {
  	bool on = false;
  	for (uint32_t i = 0; i < 4; i++)
-@@ -1192,6 +1227,12 @@ uint32_t dropPowerGating(uint32_t old, uint32_t newWptr) {
+@@ -1124,18 +1159,31 @@ static void enableFwTrace() {
+ // (auto-1020-1138). Vote the ext stream's pixel rate + 1% (PMFW max 1200 MHz), never below 600
+ // (-rmbnodispclk: keep 600).
+ bool gNoDispClk;
++static volatile uint32_t gDispClkWant = 600, gDispClkCur = 600;
++static volatile uint32_t gDispClkGrantDisp, gDispClkGrantDpp, gDispClkRespDisp, gDispClkRespDpp;
++static volatile uint32_t gDispClkVotes, gDispClkDmubRel, gDispClkWakeReapply, gDispClkLastPixKhz;
+ 
+ static void voteDispClk(uint32_t pixKhz) {
+-	static uint32_t cur = 600;
++	__atomic_store_n(&gDispClkLastPixKhz, pixKhz, __ATOMIC_RELAXED);
+ 	uint32_t mhz = (uint32_t)(((uint64_t)pixKhz * 101 + 99999) / 100000);
+ 	mhz = mhz < 600 ? 600 : mhz > 1200 ? 1200 : mhz;
+-	if (gNoDispClk || mhz == cur)
++	if (gNoDispClk)
++		return;
++	__atomic_store_n(&gDispClkWant, mhz, __ATOMIC_RELEASE);
++	uint32_t prev = __atomic_load_n(&gDispClkCur, __ATOMIC_ACQUIRE);
++	if (mhz == prev)
+ 		return;
+-	uint32_t r1 = vbiosSmcSend(0x4, mhz), g1 = vbiosSmcLastArg();  // SetDispclkFreq
+-	uint32_t r2 = vbiosSmcSend(0x6, mhz), g2 = vbiosSmcLastArg();  // SetDppclkFreq
+-	LOG("dmub-cmd: ext stream %u kHz: dispclk %u -> %u MHz (resp %x granted %u), dppclk (resp %x granted %u)", pixKhz,
+-		cur, mhz, r1, g1, r2, g2);
+-	cur = mhz;
++	uint32_t g1 = 0, g2 = 0;
++	uint32_t r1 = vbiosSmcSend(0x4, mhz, &g1);  // SetDispclkFreq
++	uint32_t r2 = vbiosSmcSend(0x6, mhz, &g2);  // SetDppclkFreq
++	LOG("dmub-cmd: stream %u kHz: dispclk %u -> %u MHz (resp %x granted %u), dppclk (resp %x granted %u)", pixKhz,
++		prev, mhz, r1, g1, r2, g2);
++	__atomic_store_n(&gDispClkCur, mhz, __ATOMIC_RELEASE);
++	__atomic_store_n(&gDispClkGrantDisp, g1, __ATOMIC_RELAXED);
++	__atomic_store_n(&gDispClkGrantDpp, g2, __ATOMIC_RELAXED);
++	__atomic_store_n(&gDispClkRespDisp, r1, __ATOMIC_RELAXED);
++	__atomic_store_n(&gDispClkRespDpp, r2, __ATOMIC_RELAXED);
++	__atomic_add_fetch(&gDispClkVotes, 1u, __ATOMIC_RELAXED);
+ }
+ 
+ void fixHdmiPixClk(uint64_t ring, uint32_t s, uint32_t clk) {
+@@ -1192,6 +1240,12 @@ uint32_t dropPowerGating(uint32_t old, uint32_t newWptr) {
  	for (uint32_t s = old; s != newWptr; s = (s + 64) % 0x2000) {
  		uint32_t hdr = vramRead64(ring + s) & 0xFFFFFFFF;
  		uint64_t q = vramRead64(ring + s);
@@ -161,7 +200,7 @@ index 7a31fb5..eabe441 100644
  		if (prevN < 8)
  			prevCmds[prevN] = q;
  		prevN++;
-@@ -1218,6 +1259,8 @@ uint32_t dropPowerGating(uint32_t old, uint32_t newWptr) {
+@@ -1218,6 +1272,8 @@ uint32_t dropPowerGating(uint32_t old, uint32_t newWptr) {
  				gEdpPowered = true;
  			gEdpOffDone = false;
  			gPanelOffOk = false;
@@ -170,7 +209,7 @@ index 7a31fb5..eabe441 100644
  		}
  		if (!gKeepFams && (hdr & 0xFF) == 0x4c) {
  			vramWrite32(ring + s, hdr & ~0xFFFFu);
-@@ -1241,7 +1284,11 @@ uint32_t dropPowerGating(uint32_t old, uint32_t newWptr) {
+@@ -1241,7 +1297,11 @@ uint32_t dropPowerGating(uint32_t old, uint32_t newWptr) {
  					LOG("bl: passed ABM sub %x at [%x] (firmware owns the PWM)", (hdr >> 8) & 0xFF, s);
  			} else if (!gKeepAbm && (hdr & 0xFFFF) == 0x0242) {
  				vramWrite32(ring + s, hdr & ~0xFFFFu);
@@ -183,7 +222,7 @@ index 7a31fb5..eabe441 100644
  				if (sendLatePllPd(ring, s))
  					real++;
  				continue;
-@@ -1352,9 +1399,15 @@ uint64_t inboxRing() {
+@@ -1352,9 +1412,15 @@ uint64_t inboxRing() {
  	return ((uint64_t)mmioRead(DmcubCw4OffHi) << 32 | mmioRead(DmcubCw4OffLo)) - fbBase;
  }
  
@@ -199,7 +238,7 @@ index 7a31fb5..eabe441 100644
  }
  
  bool dmubInject(const uint32_t *cmd, uint32_t *reply) {
-@@ -1540,20 +1593,27 @@ void logTxDiag(uint32_t newWptr) {
+@@ -1540,20 +1606,27 @@ void logTxDiag(uint32_t newWptr) {
  // hardware WPTR means the firmware is stuck on an earlier one. Once per boot: dump the last DAL
  // register accesses and the PHY A/B, DCCG, DIG1 and DMCUB state, to see what it is waiting for.
  void checkDmubStall() {
@@ -215,12 +254,12 @@ index 7a31fb5..eabe441 100644
 -	if (dumped || rp == wp)
 +	if (rp == wp) {
 +		gStallLastRp = ~0u;
-+		return;
-+	}
-+	if (gStallDumped)
  		return;
 -	if (rp != lastRp) {  // only a RPTR that hasn't moved for 200 ms counts (NO_WAIT cmds can trail)
 -		lastRp = rp;
++	}
++	if (gStallDumped)
++		return;
 +	if (rp != gStallLastRp) {  // only a RPTR that hasn't moved for 200 ms counts (NO_WAIT cmds can trail)
 +		gStallLastRp = rp;
  		sinceUs = nowUs();
@@ -233,7 +272,7 @@ index 7a31fb5..eabe441 100644
  	uint64_t fbBase = (uint64_t)(mmioRead(0x1260 + 0x16fc) & 0xFFFFFF) << 24;
  	uint64_t ring = ((uint64_t)mmioRead(DmcubCw4OffHi) << 32 | mmioRead(DmcubCw4OffLo)) - fbBase;
  	uint64_t a = vramRead64(ring + rp), b = vramRead64(ring + rp + 8);
-@@ -1602,11 +1662,13 @@ void checkDmubStall() {
+@@ -1602,11 +1675,13 @@ void checkDmubStall() {
  		LOG("stall:   (header entry_count %u)", count);
  	}
  	dumpFwPhyState("stall");
@@ -252,7 +291,7 @@ index 7a31fb5..eabe441 100644
  }
  
  uint64_t wrapWrite(uint64_t helper, uint64_t reg, uint64_t val, uint64_t d, uint64_t e, uint64_t f) {
-@@ -1617,36 +1679,56 @@ uint64_t wrapWrite(uint64_t helper, uint64_t reg, uint64_t val, uint64_t d, uint
+@@ -1617,36 +1692,56 @@ uint64_t wrapWrite(uint64_t helper, uint64_t reg, uint64_t val, uint64_t d, uint
  		forceDomainsOn();
  		return 0;
  	}
@@ -329,7 +368,60 @@ index 7a31fb5..eabe441 100644
  	}
  	uint32_t hw = remap(r, true);
  	auxDalTouch(hw);
-@@ -1850,6 +1932,20 @@ void edpAllowPowerOff(const char *why) {
+@@ -1843,6 +1938,52 @@ uint64_t wrapExecTable(uint64_t helper, uint64_t index, uint64_t params, uint64_
+ 
+ }  // namespace
+ 
++uint32_t dispClkWantedMhz() {
++	uint32_t w = __atomic_load_n(&gDispClkWant, __ATOMIC_ACQUIRE);
++	return w < 600 ? 600 : w > 1200 ? 1200 : w;
++}
++
++void dispClkNoteDmubVote(uint32_t mhz, uint32_t rDisp, uint32_t gDisp, uint32_t rDpp, uint32_t gDpp) {
++	__atomic_store_n(&gDispClkCur, mhz, __ATOMIC_RELEASE);
++	__atomic_store_n(&gDispClkGrantDisp, gDisp, __ATOMIC_RELAXED);
++	__atomic_store_n(&gDispClkGrantDpp, gDpp, __ATOMIC_RELAXED);
++	__atomic_store_n(&gDispClkRespDisp, rDisp, __ATOMIC_RELAXED);
++	__atomic_store_n(&gDispClkRespDpp, rDpp, __ATOMIC_RELAXED);
++	__atomic_add_fetch(&gDispClkDmubRel, 1u, __ATOMIC_RELAXED);
++}
++
++void dispClkReapply(const char *why) {
++	if (gNoDispClk || checkKernelArgument("-rmbnodispclkwake") || !mmioAvailable())
++		return;
++	uint32_t want = dispClkWantedMhz();
++	if (want <= 600)
++		return;
++	uint32_t g1 = 0, g2 = 0;
++	uint32_t r1 = vbiosSmcSend(0x4, want, &g1);  // SetDispclkFreq
++	uint32_t r2 = vbiosSmcSend(0x6, want, &g2);  // SetDppclkFreq
++	__atomic_store_n(&gDispClkCur, want, __ATOMIC_RELEASE);
++	__atomic_store_n(&gDispClkGrantDisp, g1, __ATOMIC_RELAXED);
++	__atomic_store_n(&gDispClkGrantDpp, g2, __ATOMIC_RELAXED);
++	__atomic_store_n(&gDispClkRespDisp, r1, __ATOMIC_RELAXED);
++	__atomic_store_n(&gDispClkRespDpp, r2, __ATOMIC_RELAXED);
++	__atomic_add_fetch(&gDispClkWakeReapply, 1u, __ATOMIC_RELAXED);
++	LOG("dispclk(%s): reapplied %u MHz -> disp(resp %x grant %u) dpp(resp %x grant %u)",
++		why ? why : "wake", want, r1, g1, r2, g2);
++}
++
++void dispClkSnap(DispClkSnap &out) {
++	out.wantMhz = __atomic_load_n(&gDispClkWant, __ATOMIC_RELAXED);
++	out.curMhz = __atomic_load_n(&gDispClkCur, __ATOMIC_RELAXED);
++	out.grantDispMhz = __atomic_load_n(&gDispClkGrantDisp, __ATOMIC_RELAXED);
++	out.grantDppMhz = __atomic_load_n(&gDispClkGrantDpp, __ATOMIC_RELAXED);
++	out.respDisp = __atomic_load_n(&gDispClkRespDisp, __ATOMIC_RELAXED);
++	out.respDpp = __atomic_load_n(&gDispClkRespDpp, __ATOMIC_RELAXED);
++	out.votes = __atomic_load_n(&gDispClkVotes, __ATOMIC_RELAXED);
++	out.dmubRel = __atomic_load_n(&gDispClkDmubRel, __ATOMIC_RELAXED);
++	out.wakeReapply = __atomic_load_n(&gDispClkWakeReapply, __ATOMIC_RELAXED);
++	out.lastPixKhz = __atomic_load_n(&gDispClkLastPixKhz, __ATOMIC_RELAXED);
++}
++
+ void edpAllowPowerOff(const char *why) {
+ 	if (gKeepEdpOffAlways || gKeepEdpOff)
+ 		return;
+@@ -1850,6 +1991,20 @@ void edpAllowPowerOff(const char *why) {
  	LOG("dmub-cmd: eDP POWER_OFF %s (%s)", why ? "allowed" : "blocked again", why ? why : "powered on");
  }
  
@@ -350,7 +442,7 @@ index 7a31fb5..eabe441 100644
  void edpPowerOffNow(const char *why) {
  	if (gKeepEdpOffAlways || gKeepEdpOff)
  		return;
-@@ -2889,6 +2985,36 @@ uint64_t wrapAgdcLinkCommit(uint64_t self, uint64_t link, uint64_t cfg, uint64_t
+@@ -2889,6 +3044,36 @@ uint64_t wrapAgdcLinkCommit(uint64_t self, uint64_t link, uint64_t cfg, uint64_t
  	return r;
  }
  
@@ -387,7 +479,7 @@ index 7a31fb5..eabe441 100644
  // presdiag: AmdFbPresenter frame pipeline counters (internal panel at 0.5 fps while a
  // monitor runs on the 5070 Ti = FB:0 handleStuckQueue every ~2 s). Normal path:
  // enqueueTransactions (+0xd8 outstanding) -> transactionVUpdateHandler applies (+0xe0)
-@@ -3167,6 +3293,10 @@ IOReturn wrapGetAttr(IOService *fb, int32_t conn, uint32_t attr, uintptr_t *valu
+@@ -3167,6 +3352,10 @@ IOReturn wrapGetAttr(IOService *fb, int32_t conn, uint32_t attr, uintptr_t *valu
  
  IOReturn wrapSetAttr(IOService *fb, int32_t conn, uint32_t attr, uintptr_t value) {
  	if (attr == AttrBklt && conn == 0 && isPanelFb(fb)) {
@@ -398,7 +490,7 @@ index 7a31fb5..eabe441 100644
  		uint32_t v = value > BkltMax ? BkltMax : static_cast<uint32_t>(value);
  		gBrgt = (v * BrgtMax + BkltMax / 2) / BkltMax;
  		if (gBrgt == 0)
-@@ -3177,10 +3307,18 @@ IOReturn wrapSetAttr(IOService *fb, int32_t conn, uint32_t attr, uintptr_t value
+@@ -3177,10 +3366,18 @@ IOReturn wrapSetAttr(IOService *fb, int32_t conn, uint32_t attr, uintptr_t value
  			lastVal = value;
  			LOG("bl: bklt set %lu", value);
  		}
@@ -417,7 +509,7 @@ index 7a31fb5..eabe441 100644
  		gBrgt = value > BrgtMax ? BrgtMax : static_cast<uint32_t>(value);
  		if (gBrgt == 0)
  			gBrgt = 1;
-@@ -3190,6 +3328,10 @@ IOReturn wrapSetAttr(IOService *fb, int32_t conn, uint32_t attr, uintptr_t value
+@@ -3190,6 +3387,10 @@ IOReturn wrapSetAttr(IOService *fb, int32_t conn, uint32_t attr, uintptr_t value
  			lastVal = value;
  			LOG("bl: brgt set %lu", value);
  		}
@@ -428,7 +520,7 @@ index 7a31fb5..eabe441 100644
  		setBacklight(static_cast<uint32_t>((uint64_t)gBrgt * 0x10000 / BrgtMax));
  		return kIOReturnSuccess;
  	}
-@@ -3279,7 +3421,7 @@ bool wrapPanelDoIntSet(IOService *panel, OSDictionary *params, const OSSymbol *s
+@@ -3279,7 +3480,7 @@ bool wrapPanelDoIntSet(IOService *panel, OSDictionary *params, const OSSymbol *s
  			auto getDsyp = reinterpret_cast<uint16_t (*)(IOService *)>(vt[0x8d8 / sizeof(void *)]);
  			auto setDsyp = reinterpret_cast<void (*)(IOService *, uint16_t)>(vt[0x8d0 / sizeof(void *)]);
  			uint16_t cur = getDsyp(panel);
@@ -437,7 +529,7 @@ index 7a31fb5..eabe441 100644
  				setDsyp(panel, 2);
  				LOG("bl: AppleIntelPanelA::doIntegerSet(%s=%u): dsyp %u -> 2", name, val, cur);
  			}
-@@ -3290,6 +3432,22 @@ bool wrapPanelDoIntSet(IOService *panel, OSDictionary *params, const OSSymbol *s
+@@ -3290,6 +3491,22 @@ bool wrapPanelDoIntSet(IOService *panel, OSDictionary *params, const OSSymbol *s
  
  }  // namespace
  
@@ -460,7 +552,7 @@ index 7a31fb5..eabe441 100644
  void displayRouteBacklight(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
  	if (checkKernelArgument("-rmbnopanel"))
  		return;
-@@ -3322,6 +3480,7 @@ void displayRoute(KernelPatcher &patcher, size_t index, mach_vm_address_t addres
+@@ -3322,6 +3539,7 @@ void displayRoute(KernelPatcher &patcher, size_t index, mach_vm_address_t addres
  	gNoRevive = checkKernelArgument("-rmbnorevive");
  	gFwAbmSet = checkKernelArgument("-rmbfwabmset");
  	gLowPwm = checkKernelArgument("-rmblowpwm");
@@ -468,7 +560,7 @@ index 7a31fb5..eabe441 100644
  	gPsWatchOn = checkKernelArgument("-rmbpswatch");
  	if (!gInboxLock)
  		gInboxLock = IOLockAlloc();
-@@ -3463,6 +3622,18 @@ void displayRoute(KernelPatcher &patcher, size_t index, mach_vm_address_t addres
+@@ -3463,6 +3681,18 @@ void displayRoute(KernelPatcher &patcher, size_t index, mach_vm_address_t addres
  			LOG("fbpath: connectionChange hook FAILED (err %d)", patcher.getError());
  		patcher.clearError();
  	}
@@ -488,10 +580,122 @@ index 7a31fb5..eabe441 100644
  		gPresMeta = reinterpret_cast<const OSMetaClass *>(
  			patcher.solveSymbol(index, "__ZN29AMDRadeonX6000_AmdFbPresenter10gMetaClassE", address, size));
 diff --git a/src/RembrandtGfx/dmub.cpp b/src/RembrandtGfx/dmub.cpp
-index 442a158..9c7bbbb 100644
+index 442a158..460d868 100644
 --- a/src/RembrandtGfx/dmub.cpp
 +++ b/src/RembrandtGfx/dmub.cpp
-@@ -239,8 +239,10 @@ void poll(void *, wait_result_t) {
+@@ -7,6 +7,8 @@
+ 
+ #include "rmb.hpp"
+ #include <IOKit/IOLib.h>
++#include <IOKit/IOLocks.h>
++#include <libkern/OSAtomic.h>
+ #include <kern/thread.h>
+ #include <Headers/kern_api.hpp>
+ 
+@@ -16,6 +18,16 @@
+ namespace {
+ uint32_t gVbiosLastArg;
+ int gVbiosMode = -1;  // -1 unprobed, 0 unavailable, 1 Raphael SMN, 2 Rembrandt MMIO
++IOLock *gVbiosLock;
++
++IOLock *vbiosLock() {
++	if (!gVbiosLock) {
++		auto l = IOLockAlloc();
++		if (l && !OSCompareAndSwapPtr(nullptr, l, &gVbiosLock))
++			IOLockFree(l);
++	}
++	return gVbiosLock;
++}
+ 
+ void probeVbiosMode() {
+ 	constexpr uint32_t SmnResp = 0x03b10998, Resp = 0x1629b;
+@@ -34,35 +46,41 @@ void probeVbiosMode() {
+ 
+ uint32_t vbiosSmcLastArg() { return gVbiosLastArg; }
+ 
+-uint32_t vbiosSmcSend(uint32_t msg, uint32_t param) {
++uint32_t vbiosSmcSend(uint32_t msg, uint32_t param, uint32_t *outArg) {
+ 	constexpr uint32_t SmnMsg = 0x03b1050c, SmnArg = 0x03b10994, SmnResp = 0x03b10998;
+ 	constexpr uint32_t Msg = 0x16283, Arg = 0x16293, Resp = 0x1629b;
++	auto l = vbiosLock();
++	if (l) IOLockLock(l);
+ 	probeVbiosMode();
+ 	if (gVbiosMode == 0) {
+ 		gVbiosLastArg = 0;
++		if (outArg) *outArg = 0;
++		if (l) IOLockUnlock(l);
+ 		return 0;
+ 	}
++	uint32_t r = 0, arg = 0;
+ 	if (gVbiosMode == 1) {
+ 		for (uint32_t t = 0; t < 1000 && smnRead(SmnResp) == 0; t++)
+ 			IODelay(10);
+ 		smnWrite(SmnResp, 0);
+ 		smnWrite(SmnArg, param);
+ 		smnWrite(SmnMsg, msg);
+-		uint32_t r = 0;
+ 		for (uint32_t t = 0; t < 20000 && (r = smnRead(SmnResp)) == 0; t++)
+ 			IODelay(10);
+-		gVbiosLastArg = smnRead(SmnArg);
+-		return r;
++		arg = smnRead(SmnArg);
++	} else {
++		for (uint32_t t = 0; t < 1000 && mmioRead(Resp) == 0; t++)
++			IODelay(10);
++		mmioWrite(Resp, 0);
++		mmioWrite(Arg, param);
++		mmioWrite(Msg, msg);
++		for (uint32_t t = 0; t < 20000 && (r = mmioRead(Resp)) == 0; t++)
++			IODelay(10);
++		arg = mmioRead(Arg);
+ 	}
+-	for (uint32_t t = 0; t < 1000 && mmioRead(Resp) == 0; t++)
+-		IODelay(10);
+-	mmioWrite(Resp, 0);
+-	mmioWrite(Arg, param);
+-	mmioWrite(Msg, msg);
+-	uint32_t r = 0;
+-	for (uint32_t t = 0; t < 20000 && (r = mmioRead(Resp)) == 0; t++)
+-		IODelay(10);
+-	gVbiosLastArg = mmioRead(Arg);
++	gVbiosLastArg = arg;
++	if (outArg) *outArg = arg;
++	if (l) IOLockUnlock(l);
+ 	return r;
+ }
+ 
+@@ -219,17 +237,25 @@ void poll(void *, wait_result_t) {
+ 			if (!gNoClkVote) {
+ 				// VBIOSSMC SetHardMinDcfclkByFreq / SetMinDeepSleepDcfclk / SetDispclkFreq / SetDppclkFreq (MHz),
+ 				// then SetPhyclkVoltageByFreq for HBR3 symbol clock; arg reads back the granted frequency.
+-				static constexpr struct { uint32_t msg, mhz; const char *name; } Votes[] = {
+-					{0x7, 600, "HardMinDcfclk"}, {0x8, 400, "MinDeepSleepDcfclk"}, {0x4, 600, "Dispclk"},
+-					{0x6, 600, "Dppclk"}, {0x9, 810, "PhyclkVoltage"}};
++				// A3.23: On S0ix wake, preserve the active stream's dispclk/dppclk floor (e.g. 1187 MHz for 240Hz
++				// eDP DSC) instead of slamming PMFW back down to 600 MHz while voteDispClk's cache stays at 1187.
++				uint32_t dclk = checkKernelArgument("-rmbnodispclkwake") ? 600u : dispClkWantedMhz();
++				const struct { uint32_t msg, mhz; const char *name; } Votes[] = {
++					{0x7, 600, "HardMinDcfclk"}, {0x8, 400, "MinDeepSleepDcfclk"}, {0x4, dclk, "Dispclk"},
++					{0x6, dclk, "Dppclk"}, {0x9, 810, "PhyclkVoltage"}};
++				uint32_t rDisp = 0, gDisp = 0, rDpp = 0, gDpp = 0;
+ 				for (auto &v : Votes) {
+ 					if (gVbiosMode == 1 && v.msg == 0x9) {
+ 						LOG("dmub: VBIOSSMC Raphael SMN: skipped SetPhyclkVoltage(%u)", v.mhz);
+ 						continue;
+ 					}
+-					uint32_t r = vbiosSmcSend(v.msg, v.mhz);
+-					LOG("dmub: VBIOSSMC Set%s(%u) resp %x arg %u, PHY %x", v.name, v.mhz, r, vbiosSmcLastArg(), phyPeek());
++					uint32_t granted = 0;
++					uint32_t r = vbiosSmcSend(v.msg, v.mhz, &granted);
++					if (v.msg == 0x4) { rDisp = r; gDisp = granted; }
++					if (v.msg == 0x6) { rDpp = r; gDpp = granted; }
++					LOG("dmub: VBIOSSMC Set%s(%u) resp %x arg %u, PHY %x", v.name, v.mhz, r, granted, phyPeek());
+ 				}
++				dispClkNoteDmubVote(dclk, rDisp, gDisp, rDpp, gDpp);
+ 				diskLogSync(100);
+ 			}
+ 			if (gNoDmubPoll) {
+@@ -239,8 +265,10 @@ void poll(void *, wait_result_t) {
  				return;
  			}
  		} else if (!want && !(cntl2 & 1) && released) {
@@ -504,7 +708,7 @@ index 442a158..9c7bbbb 100644
  		}
  	}
 diff --git a/src/RembrandtGfx/firmware.cpp b/src/RembrandtGfx/firmware.cpp
-index 96c30d0..3a57163 100644
+index 96c30d0..afa1307 100644
 --- a/src/RembrandtGfx/firmware.cpp
 +++ b/src/RembrandtGfx/firmware.cpp
 @@ -10,6 +10,9 @@
@@ -531,7 +735,7 @@ index 96c30d0..3a57163 100644
  		edpAllowPowerOff("shutdown");
  		edpPowerOffNow("shutdown");
  	}
-@@ -58,27 +65,56 @@ IOReturn powerHandler(void *, void *, UInt32 type, IOService *, void *arg, vm_si
+@@ -58,27 +65,57 @@ IOReturn powerHandler(void *, void *, UInt32 type, IOService *, void *arg, vm_si
  			LOG("sleep: from dark wake (capability change drops CPU)");
  		vramCrcStep("sleep");
  		diskLogSleep(true);
@@ -563,6 +767,7 @@ index 96c30d0..3a57163 100644
  		edpAllowPowerOff(nullptr);  // aborted or finished sleep: wake training OFFs must stay NULLed
 +		backlightSetPower(true, "HasPoweredOn");
 +		smuSleepGfxClk(false, "HasPoweredOn");
++		dispClkReapply("HasPoweredOn");
 +		edpWakeTrace("has-powered-on", false);
  		panelWakeWatch();
  		gEdpLinkPause = false;
@@ -594,7 +799,7 @@ index 96c30d0..3a57163 100644
  	}
  	// Power off: skip the PSP teardown + SMU MODE2. They only existed so the next VM start in the same
  	// host boot could re-init the PSP (dropped); on bare metal PSP/SMU are platform-wide and a MODE2
-@@ -158,9 +194,46 @@ uint64_t wrapPspPowerDown(uint64_t psp, uint64_t flags, uint64_t c, uint64_t d,
+@@ -158,9 +195,46 @@ uint64_t wrapPspPowerDown(uint64_t psp, uint64_t flags, uint64_t c, uint64_t d,
  		gartSave();
  	}
  	vramCrcStep("psp-sleep");
@@ -641,7 +846,7 @@ index 96c30d0..3a57163 100644
  // psp_np_fw_load walks HWLibs' firmware list and asks this which types to load (HWLibs' own type
  // numbering; the PSP failure event tag is this type). Skip Navi 23-only images Rembrandt lacks.
  bool skipFwType(uint32_t type) {
-@@ -262,6 +335,15 @@ void firmwareRoute(KernelPatcher &patcher, size_t index, mach_vm_address_t addre
+@@ -262,6 +336,15 @@ void firmwareRoute(KernelPatcher &patcher, size_t index, mach_vm_address_t addre
  	if (!patcher.routeMultiple(index, reqs, address, size))
  		LOG("fw: failed to route PSP firmware hooks (err %d)", patcher.getError());
  	patcher.clearError();
@@ -1577,7 +1782,7 @@ index cbbcff2..28488bb 100644
 +	    gGttKeepBacking, gGttCpuZero, gGttPruneMaps, gGttGpuZero, gGttOpts, gGttWire);
 +}
 diff --git a/src/RembrandtGfx/rmb.hpp b/src/RembrandtGfx/rmb.hpp
-index b5c9705..e4ebf6b 100644
+index b5c9705..2191daa 100644
 --- a/src/RembrandtGfx/rmb.hpp
 +++ b/src/RembrandtGfx/rmb.hpp
 @@ -7,6 +7,7 @@
@@ -1598,7 +1803,7 @@ index b5c9705..e4ebf6b 100644
  void startGoldenGuard();
  void diskLogStart(KernelPatcher &patcher);
  void dumpAmdMca();
-@@ -57,6 +61,12 @@ inline bool sleepEntering(UInt32 type, void *arg) {
+@@ -57,17 +61,43 @@ inline bool sleepEntering(UInt32 type, void *arg) {
  }
  // WillSleep..startKIQ/wake: Apple's KIQ submits fail at once instead of waiting 5 s on the MEC.
  extern volatile bool gKiqSleepSkip;
@@ -1611,7 +1816,28 @@ index b5c9705..e4ebf6b 100644
  void diskLogSync(unsigned ms);
  void syncSdmaAddrConfig(const char *when);
  void dmubPollerStart();
-@@ -68,6 +78,10 @@ uint32_t vbiosSmcLastArg();
+ void dmubResetForLoad();
+ void inboxReset();
+ // VBIOSSMC (Rembrandt display SMU mailbox) message; returns the response, arg reg holds the granted value.
+-uint32_t vbiosSmcSend(uint32_t msg, uint32_t param);
++uint32_t vbiosSmcSend(uint32_t msg, uint32_t param, uint32_t *outArg = nullptr);
+ uint32_t vbiosSmcLastArg();
++struct DispClkSnap {
++	uint32_t wantMhz;
++	uint32_t curMhz;
++	uint32_t grantDispMhz;
++	uint32_t grantDppMhz;
++	uint32_t respDisp;
++	uint32_t respDpp;
++	uint32_t votes;
++	uint32_t dmubRel;
++	uint32_t wakeReapply;
++	uint32_t lastPixKhz;
++};
++uint32_t dispClkWantedMhz();
++void dispClkNoteDmubVote(uint32_t mhz, uint32_t rDisp, uint32_t gDisp, uint32_t rDpp, uint32_t gDpp);
++void dispClkReapply(const char *why);
++void dispClkSnap(DispClkSnap &out);
  void edpPanelPowerLost();
  // System shutdown/sleep is coming: let DAL turn the eDP panel off for real (nullptr: stop).
  void edpAllowPowerOff(const char *why);
@@ -1622,7 +1848,7 @@ index b5c9705..e4ebf6b 100644
  // Send the panel power-off DAL sent earlier (and we NULLed) ourselves, before shutdown resets the GPU.
  void edpPowerOffNow(const char *why);
  // Post-S3: re-trigger a panel connect if WindowServer leaves the display on with no OTG running.
-@@ -134,6 +148,7 @@ void firmwareRoute(KernelPatcher &patcher, size_t index, mach_vm_address_t addre
+@@ -134,6 +164,7 @@ void firmwareRoute(KernelPatcher &patcher, size_t index, mach_vm_address_t addre
  // VRAM probes (framebuffer memory size, accelerator AMDHWMemory).
  void probeRouteFramebuffer(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size);
  void probeRouteAccel(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size);
@@ -1630,7 +1856,7 @@ index b5c9705..e4ebf6b 100644
  
  // GCVM fault watchdog (logs page-table walks for new faults).
  void vmWatchStart();
-@@ -161,3 +176,30 @@ void umdRoute(KernelPatcher &patcher);
+@@ -161,3 +192,30 @@ void umdRoute(KernelPatcher &patcher);
  void nvCopyPatch(mach_vm_address_t address, size_t size);  // nvcopy.cpp: NullMoth copy loop
  void nvRemovablePatch(mach_vm_address_t address, size_t size);  // nvcopy.cpp: mark NVAccel isRemovable=1
  void nvHotplugWatchStart();  // nvcopy.cpp: auto-arm NVRM/NVAccel on external FB publish
